@@ -320,6 +320,34 @@ The 500 / 503 bodies are intentionally short ("inference failed" /
 sherpa_onnx error string -- is in the container logs only. This is to
 avoid leaking internal topology to unauthenticated callers.
 
+### 5.6.1 OpenAI-compatible endpoint (`POST /v1/audio/speech`)
+
+For clients written against the OpenAI TTS API (`openai.audio.speech.create`)
+the service also exposes an OpenAI-shaped endpoint at `/v1/audio/speech`.
+
+Request body (only `input` is required; `speed` default is 1.0):
+
+| Field            | Type   | Default   | Notes                                               |
+| ---------------- | ------ | --------- | --------------------------------------------------- |
+| `model`          | string | `tts-1`   | Accepted, ignored (single FP32 model).              |
+| `input`          | string | required  | ≤ 2000 UTF-8 chars.                                 |
+| `voice`          | string | `alloy`   | Accepted, ignored (sid=0 only).                     |
+| `response_format`| string | `mp3`     | Accepted; output is always `audio/mpeg` MP3.        |
+| `speed`          | number | `1.0`     | Range `[0.25, 4.0]`; clamped to `[0.7, 1.5]` silently. |
+
+Response: `200 audio/mpeg` (raw MP3 bytes), same as `/v1/tts`. Error
+status codes (`400`, `422`, `429`, `500`, `503`) match the `/v1/tts`
+endpoint.
+
+Example:
+
+```bash
+curl -X POST http://localhost:8000/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{"model":"tts-1","input":"你好世界","voice":"alloy","response_format":"mp3","speed":1.0}' \
+  --output out.mp3
+```
+
 ### 5.7 Concurrency model (single-lane, queue-bounded)
 
 The service enforces a hard single-lane invariant on the sherpa_onnx

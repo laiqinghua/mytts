@@ -54,7 +54,9 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app.config import (  # noqa: E402
     HARD_SEGMENT_CHARS,
+    MAX_SPEED,
     MAX_TEXT_CHARS,
+    MIN_SPEED,
     SOFT_SEGMENT_CHARS,
     TtsConfig,
 )
@@ -605,3 +607,162 @@ class TestSanitizedErrorResponses:
         body = r.text
         assert "/srv/secret/model" not in body
         assert "cannot open" not in body
+
+
+# ---------------------------------------------------------------------------
+# OpenAI-compatible TTS endpoint -- POST /v1/audio/speech
+# ---------------------------------------------------------------------------
+
+class TestOpenaiCompatibleSpeech:
+    """End-to-end tests for the OpenAI TTS compatible endpoint."""
+
+    def test_minimal_request_returns_mp3(self, tmp_path: Path) -> None:
+        """Only the required ``input`` field -- everything else uses defaults."""
+        app = _make_app(tmp_path)
+        with TestClient(app) as client:
+            r = client.post(
+                "/v1/audio/speech",
+                json={"model": "tts-1", "input": "你好", "voice": "alloy"},
+            )
+        assert r.status_code == 200, r.text
+        assert r.headers["content-type"].startswith("audio/mpeg")
+        assert r.content.startswith(b"ID3")  # fake MP3 payload
+
+    def test_full_request_accepted(self, tmp_path: Path) -> None:
+        """All OpenAI fields populated."""
+        app = _make_app(tmp_path)
+        with TestClient(app) as client:
+            r = client.post("/v1/audio/speech", json={
+                "model": "gpt-4o-mini-tts",
+                "input": "你好世界",
+                "voice": "coral",
+                "response_format": "mp3",
+                "speed": 1.5,
+            })
+        assert r.status_code == 200
+
+    def test_response_format_opus_silently_downcast(self, tmp_path: Path) -> None:
+        """Non-mp3 ``response_format`` is silently served as MP3 (no 422)."""
+        app = _make_app(tmp_path)
+        with TestClient(app) as client:
+            for fmt in ("opus", "wav", "pcm", "flac", "aac", "garbage"):
+                r = client.post("/v1/audio/speech", json={
+                    "model": "tts-1", "input": "hi",
+                    "voice": "alloy", "response_format": fmt,
+                })
+                assert r.status_code == 200, f"{fmt} returned {r.status_code}"
+                assert r.headers["content-type"].startswith("audio/mpeg"), (
+                    f"{fmt} returned wrong content-type"
+                )
+
+    def test_speed_above_mytts_max_clamped(self, tmp_path: Path) -> None:
+        """speed=3.0 is silently clamped to MAX_SPEED (1.5), not 422."""
+        engine = FakeEngine()
+        app = _make_app(tmp_path, engine=engine)
+        with TestClient(app) as client:
+            r = client.post("/v1/audio/speech", json={
+                "model": "tts-1", "input": "hi",
+                "voice": "alloy", "speed": 3.0,
+            })
+        assert r.status_code == 200
+        # Engine received the clamped speed.
+        assert all(c["speed"] == pytest.approx(MAX_SPEED) for c in engine.calls)
+
+    def test_speed_below_mytts_min_clamped(self, tmp_path: Path) -> None:
+        """speed=0.3 is within Pydantic range [0.25, 4.0] but below
+        mytts MIN_SPEED=0.7; handler silently clamps to 0.7 instead
+        of rejecting."""
+        engine = FakeEngine()
+        app = _make_app(tmp_path, engine=engine)
+        with TestClient(app) as client:
+            r = client.post("/v1/audio/speech", json={
+                "model": "tts-1", "input": "hi",
+                "voice": "alloy", "speed": 0.3,
+            })
+        assert r.status_code == 200
+        assert all(c["speed"] == pytest.approx(MIN_SPEED) for c in engine.calls)
+
+    def test_speed_below_pydantic_min_rejected(self, tmp_path: Path) -> None:
+        """speed=0.1 is below Pydantic ge=0.25 -> 422."""
+        app = _make_app(tmp_path)
+        with TestClient(app) as client:
+            r = client.post("/v1/audio/speech", json={
+                "model": "tts-1", "input": "hi",
+                "voice": "alloy", "speed": 0.1,
+            })
+        assert r.status_code == 422
+
+    def test_speed_above_pydantic_max_rejected(self, tmp_path: Path) -> None:
+        """Pydantic le=4.0 catches speed > 4.0 (above OpenAI range)."""
+        app = _make_app(tmp_path)
+        with TestClient(app) as client:
+            r = client.post("/v1/audio/speech", json={
+                "model": "tts-1", "input": "hi",
+                "voice": "alloy", "speed": 5.0,
+            })
+        assert r.status_code == 422
+
+    def test_empty_input_is_400(self, tmp_path: Path) -> None:
+        app = _make_app(tmp_path)
+        with TestClient(app) as client:
+            r = client.post("/v1/audio/speech", json={
+                "model": "tts-1", "input": "   ", "voice": "alloy",
+            })
+        assert r.status_code == 400
+
+    def test_oversize_input_is_422(self, tmp_path: Path) -> None:
+        """Pydantic ``max_length=MAX_TEXT_CHARS`` returns 422."""
+        app = _make_app(tmp_path)
+        with TestClient(app) as client:
+            r = client.post("/v1/audio/speech", json={
+                "model": "tts-1",
+                "input": "啊" * (MAX_TEXT_CHARS + 1),
+                "voice": "alloy",
+            })
+        assert r.status_code == 422
+
+    def test_input_at_max_length_accepted(self, tmp_path: Path) -> None:
+        """Boundary: exactly MAX_TEXT_CHARS chars is accepted."""
+        app = _make_app(tmp_path)
+        with TestClient(app) as client:
+            r = client.post("/v1/audio/speech", json={
+                "model": "tts-1",
+                "input": "啊" * MAX_TEXT_CHARS,
+                "voice": "alloy",
+            })
+        assert r.status_code == 200
+
+    def test_voice_does_not_affect_sid(self, tmp_path: Path) -> None:
+        """Voice field is ignored -- engine always sees sid=0."""
+        engine = FakeEngine()
+        app = _make_app(tmp_path, engine=engine)
+        with TestClient(app) as client:
+            client.post("/v1/audio/speech", json={
+                "model": "anything", "input": "你好",
+                "voice": "anything-special", "speed": 1.0,
+            })
+        assert len(engine.calls) >= 1
+        assert engine.calls[0]["sid"] == 0
+
+    def test_counters_incremented(self, tmp_path: Path) -> None:
+        metrics = Metrics()
+        app = _make_app(tmp_path, metrics=metrics)
+        with TestClient(app) as client:
+            client.post("/v1/audio/speech", json={
+                "model": "tts-1", "input": "你好", "voice": "alloy",
+            })
+        assert metrics.requests_total == 1
+        assert metrics.mp3_bytes_streamed_total > 0
+        # inflight back to 0 after response
+        assert metrics.requests_inflight == 0
+
+    def test_temp_file_cleaned(self, tmp_path: Path) -> None:
+        """BackgroundTask unlinks the MP3 after streaming."""
+        app = _make_app(tmp_path)
+        with TestClient(app) as client:
+            r = client.post("/v1/audio/speech", json={
+                "model": "tts-1", "input": "hi", "voice": "alloy",
+            })
+        assert r.status_code == 200
+        leftovers = list(app.state.config.workdir.glob("*.mp3"))
+        assert leftovers == [], f"leftover mp3 files: {leftovers}"

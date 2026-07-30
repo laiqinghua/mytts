@@ -15,6 +15,9 @@ Routes
                         returns ``audio/mpeg`` (the temporary MP3 file)
                         with a ``BackgroundTask`` that unlinks it after
                         the response has been sent.
+* ``POST /v1/audio/speech`` -- OpenAI-compatible TTS endpoint; same
+                              service as ``/v1/tts``, accepts
+                              ``{model, input, voice, response_format, speed}``.
 
 Design choices
 --------------
@@ -97,6 +100,44 @@ class TtsRequest(BaseModel):
         ge=MIN_SPEED,
         le=MAX_SPEED,
         description="Speech rate multiplier; clamped to [0.7, 1.5].",
+    )
+
+
+class OpenaiTtsRequest(BaseModel):
+    """Body of ``POST /v1/audio/speech`` -- OpenAI-compatible TTS.
+
+    Field mapping (``mytts`` only emits MP3 from a single FP32 voice; fields
+    that do not apply are accepted but ignored):
+
+    * ``model``           -- accepted, ignored (mytts has a single model).
+    * ``input``           -- maps to ``text``; capped at ``MAX_TEXT_CHARS``
+                             via Pydantic ``max_length`` (returns 422 on
+                             over-limit, mirroring ``TtsRequest``).
+    * ``voice``           -- accepted, ignored (sid=0 is the only voice).
+    * ``response_format`` -- accepted as a free-form string; mytts always
+                             returns ``audio/mpeg`` regardless of what the
+                             client asked for. This silent downcast is
+                             intentional and lets OpenAI SDK clients
+                             ("opus", "wav", ...) work end-to-end.
+    * ``speed``           -- OpenAI range is 0.25..4.0; clamped silently
+                             to ``[MIN_SPEED, MAX_SPEED]`` internally.
+    """
+    model: str = Field(default="tts-1", description="Ignored; mytts has one model.")
+    input: str = Field(
+        ...,
+        max_length=MAX_TEXT_CHARS,
+        description=f"UTF-8 text; 1..{MAX_TEXT_CHARS} chars after strip.",
+    )
+    voice: str = Field(default="alloy", description="Ignored; sid=0 is the only voice.")
+    response_format: str = Field(
+        default="mp3",
+        description="Always served as MP3; values other than 'mp3' are silently downcast.",
+    )
+    speed: float = Field(
+        default=1.0,
+        ge=0.25,
+        le=4.0,
+        description="Playback speed; clamped to [0.7, 1.5] internally.",
     )
 
 
@@ -377,7 +418,7 @@ def create_app(
     """
     app = FastAPI(
         title="mytts",
-        version="0.3.0",
+        version="0.4.0",
         description="HTTP TTS service for sherpa-onnx VITS Melo zh_en (FP32).",
         lifespan=_lifespan,
     )
@@ -555,6 +596,106 @@ def create_app(
             # ALWAYS release the inflight counter, even on unhandled
             # exceptions. This is the defence-in-depth against
             # "unknown exception leaks a counter".
+            m.requests_inflight -= 1
+
+    @app.post("/v1/audio/speech")
+    async def openai_synthesize(
+        request: Request,
+        body: OpenaiTtsRequest,
+        background: BackgroundTasks,
+    ) -> Response:
+        """OpenAI-compatible TTS endpoint.
+
+        Accepts the standard OpenAI TTS request shape
+        (``model / input / voice / response_format / speed``) and returns
+        ``audio/mpeg``. The output is always MP3 at the deployment-configured
+        bitrate (64 kbps); ``response_format`` is honoured in name only.
+
+        Concurrency, metrics, and error semantics are identical to
+        ``POST /v1/tts`` -- both routes share the same single-lane
+        :class:`~app.service.TtsService`.
+        """
+        m: Metrics = request.app.state.metrics
+        m.requests_total += 1
+        m.requests_inflight += 1
+        try:
+            # ---- Pre-flight: input shape -----------------------------------
+            text = (body.input or "").strip()
+            if not text:
+                m.requests_4xx_total += 1
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="input is empty",
+                )
+
+            # ---- Pre-flight: service available ------------------------------
+            service: Optional[TtsService] = getattr(
+                request.app.state, "service", None,
+            )
+            if service is None:
+                m.requests_5xx_total += 1
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="tts engine not ready",
+                )
+
+            # ---- Segment ---------------------------------------------------
+            segments = segment_text(
+                text, soft=SOFT_SEGMENT_CHARS, hard=HARD_SEGMENT_CHARS,
+            )
+            if not segments:
+                m.requests_4xx_total += 1
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="input produced no segments after segmentation",
+                )
+
+            # ---- Map speed: OpenAI range [0.25, 4.0] -> mytts [0.7, 1.5] -
+            speed = max(MIN_SPEED, min(MAX_SPEED, float(body.speed)))
+
+            # ---- Inference + encode ----------------------------------------
+            t0 = time.perf_counter()
+            try:
+                final_path, request_id = await service.generate_mp3(
+                    segments, speed=speed,
+                )
+            except QueueFullError:
+                m.requests_429_total += 1
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="queue full",
+                )
+            except InferenceError:
+                m.requests_5xx_total += 1
+                # Sanitize: same posture as the existing /v1/tts route.
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="inference failed",
+                )
+            inference_seconds = time.perf_counter() - t0
+            m.observe_inference(inference_seconds)
+
+            # ---- Stream the MP3 (always MP3, regardless of response_format)
+            mp3_size = final_path.stat().st_size
+            m.mp3_bytes_streamed_total += mp3_size
+
+            def _cleanup() -> None:
+                try:
+                    final_path.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
+
+            background.add_task(_cleanup)
+            return FileResponse(
+                path=str(final_path),
+                media_type="audio/mpeg",
+                filename=f"{request_id}.mp3",
+                background=background,
+            )
+        finally:
+            # ALWAYS release the inflight counter, mirroring /v1/tts.
             m.requests_inflight -= 1
 
     # -- Exception handlers --------------------------------------------
