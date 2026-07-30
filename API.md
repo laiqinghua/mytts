@@ -122,7 +122,7 @@ curl -X POST http://localhost:8000/v1/tts \
 
 ```bash
 curl http://localhost:8000/ready
-# {"ready": true, "engine_loaded": true, "warmup_done": true, "sample_rate": 44100}
+# {"ready": true, "engine_loaded": true, "warmup_done": true, "sample_rate": 24000}
 ```
 
 ---

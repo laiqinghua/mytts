@@ -15,7 +15,7 @@
 #
 # Environment variables (all optional):
 #   REPORTS_DIR            default /reports
-#   MODEL_DIR              default /models/vits-melo-tts-zh_en
+#   MODEL_DIR              default /models/kokoro-int8-multi-lang-v1_1
 #   THREADS                default 2
 #   BITRATE                default 64k
 #   WARMUP                 default 1
@@ -28,14 +28,14 @@
 set -euo pipefail
 
 REPORTS_DIR="${REPORTS_DIR:-/reports}"
-MODEL_DIR="${MODEL_DIR:-/models/vits-melo-tts-zh_en}"
+MODEL_DIR="${MODEL_DIR:-/models/kokoro-int8-multi-lang-v1_1}"
 THREADS="${THREADS:-2}"
 BITRATE="${BITRATE:-64k}"
 WARMUP="${WARMUP:-1}"
 ITERATIONS="${ITERATIONS:-3}"
 STABILITY_ITERATIONS="${STABILITY_ITERATIONS:-5}"
 WARMUP_STABILITY="${WARMUP_STABILITY:-2}"
-VARIANT="${VARIANT:-fp32 int8}"
+VARIANT="${VARIANT:-int8}"
 FAIL_FAST="${FAIL_FAST:-1}"
 SCRIPT="/app/scripts/benchmark_model.py"
 

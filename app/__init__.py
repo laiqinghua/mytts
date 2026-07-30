@@ -1,7 +1,7 @@
 """
 app/
 ====
-Phase 1 HTTP TTS service for sherpa-onnx VITS Melo TTS (zh_en).
+Phase 1 HTTP TTS service for sherpa-onnx Kokoro TTS (multi-lang v1.1).
 
 Public surface (stable, re-exported here):
   * :func:`app.main.create_app` -- the FastAPI application factory used
@@ -13,7 +13,7 @@ unit-testable without the native sherpa_onnx binary:
 
   * :mod:`app.config`  -- constants + env-var overrides
   * :mod:`app.text`    -- pure text segmentation
-  * :mod:`app.engine`  -- wraps ``sherpa_onnx.OfflineTts`` (FP32 only)
+  * :mod:`app.engine`  -- wraps ``sherpa_onnx.OfflineTts`` (Kokoro multi-lang v1.1 / VITS)
   * :mod:`app.service` -- single-lane inference queue + ffmpeg glue
   * :mod:`app.main`    -- FastAPI routes, lifespan, metrics
 """

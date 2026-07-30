@@ -3,7 +3,7 @@
 """
 scripts/benchmark_model.py
 ==========================
-Phase 0 benchmark for sherpa-onnx VITS Melo TTS (zh_en), FP32 and INT8.
+Phase 0 benchmark for sherpa-onnx TTS backends (Kokoro multi-lang v1.1 and legacy VITS Melo zh_en), FP32 and INT8.
 
 What this script does
 ---------------------
@@ -76,9 +76,10 @@ from typing import Any, Dict, List, Optional
 
 
 # ---------------------------------------------------------------------------
-# Static configuration: the file set sherpa-onnx VITS Melo zh_en needs.
+# Static configuration: the file sets sherpa-onnx TTS backends need.
 # ---------------------------------------------------------------------------
-REQUIRED_FILES_COMMON: List[str] = [
+# VITS (Melo zh_en) auxiliary files.
+REQUIRED_FILES_VITS_COMMON: List[str] = [
     "tokens.txt",
     "lexicon.txt",
     "phone.fst",
@@ -87,8 +88,21 @@ REQUIRED_FILES_COMMON: List[str] = [
     "new_heteronym.fst",
     "dict",
 ]
-REQUIRED_FILES_FP32: List[str] = ["model.onnx"] + REQUIRED_FILES_COMMON
-REQUIRED_FILES_INT8: List[str] = ["model.int8.onnx"] + REQUIRED_FILES_COMMON
+# Kokoro multi-lang (v1.1) auxiliary files. The presence of ``voices.bin``
+# is what distinguishes a Kokoro directory from a VITS one at runtime.
+REQUIRED_FILES_KOKORO_COMMON: List[str] = [
+    "tokens.txt",
+    "voices.bin",
+    "espeak-ng-data",
+    "dict",
+    "lexicon-zh.txt",
+    "lexicon-us-en.txt",
+    "phone-zh.fst",
+    "date-zh.fst",
+    "number-zh.fst",
+]
+REQUIRED_FILES_FP32: List[str] = ["model.onnx"] + REQUIRED_FILES_VITS_COMMON
+REQUIRED_FILES_INT8: List[str] = ["model.int8.onnx"] + REQUIRED_FILES_VITS_COMMON
 
 # Allowed MP3 bitrate strings. libmp3lame accepts a wide range; we cap at
 # the LAME sane maximum and standard radio/CD tiers.
@@ -98,8 +112,9 @@ VALID_BITRATES = {
     "224k", "256k", "320k",
 }
 
-# GenerationConfig defaults. Sid 0 is the only speaker for the Melo zh_en
-# checkpoint; speed 1.0 is neutral.
+# GenerationConfig defaults. For Kokoro v1.1 ``sid`` indexes
+# ``voices.bin`` (0..102, 103 speakers); for VITS (Melo zh_en) only sid=0
+# exists. speed 1.0 is neutral.
 DEFAULT_SID = 0
 DEFAULT_SPEED = 1.0
 # silence_scale is VITS-specific: 0.0 means "no extra silence between
@@ -113,9 +128,10 @@ DEFAULT_SILENCE_SCALE = 0.2
 MAX_THREADS = 256
 
 # Minimum reasonable file sizes for the real ONNX checkpoints, used to
-# reject LFS pointers and truncated downloads. The real files are
-# ~107 MiB (FP32) and ~51 MiB (INT8); these thresholds are well below
-# those numbers but orders of magnitude above a 133-byte LFS pointer.
+# reject LFS pointers and truncated downloads. For Kokoro int8 v1.1 the
+# real model.int8.onnx is ~89 MiB; for Melo FP32 ~163 MiB. These
+# thresholds are well below those numbers but orders of magnitude above a
+# ~133-byte LFS pointer stub.
 MIN_MODEL_SIZES: Dict[str, int] = {
     "fp32": 20 * 1024 * 1024,   # 20 MiB
     "int8": 10 * 1024 * 1024,   # 10 MiB
@@ -212,10 +228,37 @@ def validate_bitrate(bitrate: str) -> str:
     return bitrate
 
 
-def check_model_files(model_dir: Path, variant: str) -> Path:
-    """Validate that the model directory has every file the variant needs
+def _resolve_onnx_path(model_dir: Path, variant: str) -> Optional[Path]:
+    """Pick the ONNX file to load.
+
+    The INT8 package ships ``model.int8.onnx``; the FP32 package ships
+    ``model.onnx``. Some distributions name the quantised model
+    ``model.onnx`` directly. We prefer ``model.int8.onnx`` when
+    ``variant=="int8"``, then fall back to whichever exists. The
+    LFS-pointer / size sanity check happens afterwards in
+    :func:`check_model_files`.
+    """
+    int8 = model_dir / "model.int8.onnx"
+    fp32 = model_dir / "model.onnx"
+    if variant == "int8" and int8.exists():
+        return int8
+    if fp32.exists():
+        return fp32
+    if int8.exists():
+        return int8
+    return None
+
+
+def check_model_files(
+    model_dir: Path, variant: str, model_type: str = "auto",
+) -> Path:
+    """Validate that the model directory has every file the backend needs
     AND that the ONNX itself is a real model (not an LFS pointer or a
     truncated download).
+
+    ``model_type`` is one of ``"auto"``, ``"kokoro"``, ``"vits"``. When
+    ``"auto"`` (the default) it is inferred from the directory: a
+    ``voices.bin`` file marks a Kokoro directory, otherwise VITS.
 
     Returns the absolute path to the chosen ONNX model. Raises:
       * ``FileNotFoundError`` if any required file is missing, or
@@ -227,33 +270,36 @@ def check_model_files(model_dir: Path, variant: str) -> Path:
             f"model directory does not exist: {model_dir}. "
             f"Run scripts/download_model.sh first."
         )
-    required = REQUIRED_FILES_INT8 if variant == "int8" else REQUIRED_FILES_FP32
-    missing = [f for f in required if not (model_dir / f).exists()]
+    if model_type == "auto":
+        model_type = "kokoro" if (model_dir / "voices.bin").exists() else "vits"
+    if model_type == "kokoro":
+        common = REQUIRED_FILES_KOKORO_COMMON
+    else:
+        common = REQUIRED_FILES_VITS_COMMON
+    missing = [f for f in common if not (model_dir / f).exists()]
+
+    onnx_path = _resolve_onnx_path(model_dir, variant)
+    if onnx_path is None:
+        missing.append("model.int8.onnx" if variant == "int8" else "model.onnx")
+
     if missing:
         raise FileNotFoundError(
-            f"missing required files for variant={variant} under {model_dir}: "
-            f"{missing}"
+            f"missing required files for model_type={model_type} "
+            f"variant={variant} under {model_dir}: {missing}"
         )
-    onnx_name = "model.int8.onnx" if variant == "int8" else "model.onnx"
-    onnx_path = (model_dir / onnx_name).resolve()
 
     # ---- ONNX sanity: not an LFS pointer, not truncated ----------------
     if is_git_lfs_pointer(onnx_path):
         raise InvalidModelFileError(
-            f"{onnx_name} under {model_dir} is a Git LFS pointer "
+            f"{onnx_path.name} under {model_dir} is a Git LFS pointer "
             f"(a small text stub), not a real ONNX model. "
-            f"The official sherpa-onnx release tarball ships the INT8 "
-            f"checkpoint as a pointer only; the real file must be "
-            f"downloaded separately. Re-run scripts/download_model.sh "
-            f"so it can fetch the real file from Hugging Face. "
-            f"If HF access is unavailable, benchmark only the FP32 "
-            f"variant (--variant fp32)."
+            f"Re-run scripts/download_model.sh to fetch a complete model."
         )
     actual_size = onnx_path.stat().st_size
     min_size = MIN_MODEL_SIZES[variant]
     if actual_size < min_size:
         raise InvalidModelFileError(
-            f"{onnx_name} under {model_dir} is {actual_size} bytes, "
+            f"{onnx_path.name} under {model_dir} is {actual_size} bytes, "
             f"which is below the minimum reasonable size for {variant} "
             f"({min_size} bytes). The file is likely truncated or "
             f"corrupted. Re-run scripts/download_model.sh."
@@ -404,45 +450,75 @@ def _ensure_writable(output_dir: Path) -> bool:
 def load_tts(model_dir: Path, variant: str, threads: int):
     """Build and return a ``sherpa_onnx.OfflineTts``.
 
-    Configuration:
-      * provider = "cpu", num_threads = user-configured
-      * max_num_sentences = 1
-      * rule_fsts = phone,date,number  (new_heteronym.fst is intentionally
-        not part of rule_fsts; sherpa-onnx consumes it separately if at all)
-      * VITS sub-config: model / lexicon / tokens. We do NOT set
-        ``data_dir`` for the Melo zh_en checkpoint: sherpa-onnx >= 1.12.15
-        resolves the ``dict/`` directory automatically when ``lexicon``
-        and ``tokens`` are configured. Setting ``data_dir`` to a non-existing
-        path on some releases causes ``config.validate()`` to fail.
-      * After construction, ``config.validate()`` is called explicitly so
-        misconfiguration produces a clear error here instead of a confusing
-        crash from the C++ runtime later.
+    The backend is auto-detected from ``model_dir``:
+      * ``kokoro`` -- a ``voices.bin`` file is present. Builds an
+        ``OfflineTtsKokoroModelConfig`` (model / voices / tokens /
+        data_dir / dict_dir / lexicon-zh + lexicon-us-en) plus the
+        ``phone-zh/date-zh/number-zh`` rule FSTs. 103 speakers;
+        ``sid`` indexes ``voices.bin`` (0..102).
+      * ``vits``   -- legacy ``vits-melo-tts-zh_en`` (no ``voices.bin``).
+        Builds an ``OfflineTtsVitsModelConfig`` plus the
+        ``phone/date/number`` rule FSTs. Single speaker (sid=0).
+
+    Both branches use provider="cpu", num_threads=user-configured,
+    max_num_sentences=1 and call ``config.validate()`` explicitly so
+    misconfiguration produces a clear error here instead of a confusing
+    crash from the C++ runtime later.
     """
     import sherpa_onnx  # lazy: heavy native import
 
     onnx_path = check_model_files(model_dir, variant)
+    model_type = "kokoro" if (model_dir / "voices.bin").exists() else "vits"
 
-    vits_cfg = sherpa_onnx.OfflineTtsVitsModelConfig()
-    vits_cfg.model = onnx_path.as_posix()
-    vits_cfg.lexicon = (model_dir / "lexicon.txt").as_posix()
-    vits_cfg.tokens = (model_dir / "tokens.txt").as_posix()
-    # Intentionally NOT setting vits_cfg.data_dir: sherpa-onnx >= 1.12.15
-    # locates the dict/ subdirectory via lexicon/tokens for this model.
+    if model_type == "kokoro":
+        kokoro_cfg = sherpa_onnx.OfflineTtsKokoroModelConfig()
+        kokoro_cfg.model = onnx_path.as_posix()
+        kokoro_cfg.voices = (model_dir / "voices.bin").as_posix()
+        kokoro_cfg.tokens = (model_dir / "tokens.txt").as_posix()
+        kokoro_cfg.data_dir = (model_dir / "espeak-ng-data").as_posix()
+        kokoro_cfg.dict_dir = (model_dir / "dict").as_posix()
+        # Kokoro uses the Chinese + US-English lexicons.
+        kokoro_cfg.lexicon = ",".join([
+            (model_dir / "lexicon-zh.txt").as_posix(),
+            (model_dir / "lexicon-us-en.txt").as_posix(),
+        ])
 
-    model_cfg = sherpa_onnx.OfflineTtsModelConfig()
-    model_cfg.provider = "cpu"
-    model_cfg.num_threads = int(threads)
-    model_cfg.debug = False
-    model_cfg.vits = vits_cfg
+        model_cfg = sherpa_onnx.OfflineTtsModelConfig()
+        model_cfg.provider = "cpu"
+        model_cfg.num_threads = int(threads)
+        model_cfg.debug = False
+        model_cfg.kokoro = kokoro_cfg
 
-    cfg = sherpa_onnx.OfflineTtsConfig()
-    cfg.model = model_cfg
-    cfg.rule_fsts = ",".join([
-        (model_dir / "phone.fst").as_posix(),
-        (model_dir / "date.fst").as_posix(),
-        (model_dir / "number.fst").as_posix(),
-    ])
-    cfg.max_num_sentences = 1
+        cfg = sherpa_onnx.OfflineTtsConfig()
+        cfg.model = model_cfg
+        cfg.rule_fsts = ",".join([
+            (model_dir / "phone-zh.fst").as_posix(),
+            (model_dir / "date-zh.fst").as_posix(),
+            (model_dir / "number-zh.fst").as_posix(),
+        ])
+        cfg.max_num_sentences = 1
+    else:
+        vits_cfg = sherpa_onnx.OfflineTtsVitsModelConfig()
+        vits_cfg.model = onnx_path.as_posix()
+        vits_cfg.lexicon = (model_dir / "lexicon.txt").as_posix()
+        vits_cfg.tokens = (model_dir / "tokens.txt").as_posix()
+        # Intentionally NOT setting vits_cfg.data_dir: sherpa-onnx >=
+        # 1.12.15 locates the dict/ subdirectory via lexicon/tokens.
+
+        model_cfg = sherpa_onnx.OfflineTtsModelConfig()
+        model_cfg.provider = "cpu"
+        model_cfg.num_threads = int(threads)
+        model_cfg.debug = False
+        model_cfg.vits = vits_cfg
+
+        cfg = sherpa_onnx.OfflineTtsConfig()
+        cfg.model = model_cfg
+        cfg.rule_fsts = ",".join([
+            (model_dir / "phone.fst").as_posix(),
+            (model_dir / "date.fst").as_posix(),
+            (model_dir / "number.fst").as_posix(),
+        ])
+        cfg.max_num_sentences = 1
 
     # Explicit validation. The sherpa-onnx binding returns True for a valid
     # configuration and False otherwise.
@@ -455,9 +531,10 @@ def load_tts(model_dir: Path, variant: str, threads: int):
     if not is_valid:
         raise RuntimeError(
             "sherpa_onnx.OfflineTtsConfig.validate() failed:\n"
-            f"  model_dir: {model_dir}\n"
-            f"  variant:   {variant}\n"
-            f"  onnx:      {onnx_path}"
+            f"  model_dir:  {model_dir}\n"
+            f"  variant:    {variant}\n"
+            f"  model_type: {model_type}\n"
+            f"  onnx:       {onnx_path}"
         )
 
     return sherpa_onnx.OfflineTts(cfg)
@@ -606,11 +683,11 @@ def generate_one(
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="benchmark_model.py",
-        description="Phase 0 benchmark for sherpa-onnx VITS Melo TTS zh_en.",
+        description="Phase 0 benchmark for sherpa-onnx TTS (Kokoro multi-lang v1.1 / VITS Melo zh_en).",
     )
     p.add_argument(
         "--model-dir", type=Path,
-        default=Path(os.environ.get("MODEL_DIR", "/models/vits-melo-tts-zh_en")),
+        default=Path(os.environ.get("MODEL_DIR", "/models/kokoro-int8-multi-lang-v1_1")),
         help="Directory containing the extracted model files.",
     )
     p.add_argument(
@@ -658,7 +735,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--sid", type=int, default=DEFAULT_SID,
-        help="Speaker id for VITS generation (default 0).",
+        help="Speaker id; Kokoro indexes voices.bin (0..102), VITS only 0 (default 0).",
     )
     p.add_argument(
         "--speed",
@@ -675,7 +752,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
             os.environ.get("SILENCE_SCALE", str(DEFAULT_SILENCE_SCALE)),
             name="silence-scale",
         ),
-        help="VITS silence_scale passed via GenerationConfig (default 0.2).",
+        help="VITS silence_scale via GenerationConfig (Kokoro ignores it; default 0.2).",
     )
     p.add_argument(
         "--keep-warmup-mp3",

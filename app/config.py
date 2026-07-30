@@ -9,6 +9,19 @@ the package can import plain constants. Override sources (highest first):
     1. constructor argument (tests)
     2. environment variable (production)
     3. module default
+
+The engine supports two sherpa-onnx backends, selected automatically at
+load time by inspecting the model directory:
+
+    * ``kokoro``  -- ``kokoro-int8-multi-lang-v1_1`` (or FP32 variant).
+                   Detected by the presence of ``voices.bin``.
+                   Has 103 speakers; ``sid`` selects one (0..102).
+    * ``vits``    -- ``vits-melo-tts-zh_en`` (legacy). Detected by
+                   ``lexicon.txt`` / ``phone.fst`` without ``voices.bin``.
+                   Single speaker (sid=0).
+
+``MODEL_DIR`` points at the extracted directory; ``variant`` selects the
+ONNX precision (``fp32`` or ``int8``).
 """
 
 from __future__ import annotations
@@ -44,7 +57,13 @@ HARD_SEGMENT_CHARS = 150
 MP3_BITRATE = "64k"
 MP3_CHANNELS = 1   # mono
 
-#: sherpa_onnx VITS generation knobs.
+#: Default ONNX precision. The container runs the INT8 checkout of the
+#: model by default (smaller working set, well inside the 1 GiB cap).
+DEFAULT_VARIANT = "int8"
+
+#: Sherpa-onnx generation knobs.
+#: For Kokoro, ``sid`` is a speaker index into ``voices.bin`` (0..102,
+#: 103 speakers in v1.1). For VITS (Melo), only sid=0 exists.
 DEFAULT_SID = 0
 DEFAULT_SILENCE_SCALE = 0.2
 
@@ -107,6 +126,13 @@ _legacy_tail_grace_unused = 30.0
 # Env-var parsing helpers
 # ---------------------------------------------------------------------------
 
+def _env_str(name: str, default: str) -> str:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    return raw
+
+
 def _env_int(name: str, default: int) -> int:
     raw = os.environ.get(name)
     if raw is None or raw == "":
@@ -156,8 +182,11 @@ class TtsConfig:
     """
 
     model_dir: Path = Path(
-        os.environ.get("MODEL_DIR", "/models/vits-melo-tts-zh_en")
+        os.environ.get("MODEL_DIR", "/models/kokoro-int8-multi-lang-v1_1")
     )
+    #: ONNX precision to load: "fp32" or "int8". The container defaults
+    #: to "int8" (smaller resident set, comfortably under the 1 GiB cap).
+    variant: str = _env_str("VARIANT", DEFAULT_VARIANT)
     #: Number of CPU threads for sherpa-onnx (provider="cpu"). The spec
     #: fixes this at 2; the field exists so future tuning does not
     #: require a code change.
@@ -173,9 +202,11 @@ class TtsConfig:
     ffmpeg_timeout_s: float = _env_float("FFMPEG_TIMEOUT_S", FFMPEG_TIMEOUT_S)
     #: Stale-temp-file TTL (used at startup only).
     temp_file_ttl_s: int = _env_int("TEMP_FILE_TTL_S", TEMP_FILE_TTL_S)
-    #: Speaker id (Melo zh_en has only sid=0).
+    #: Speaker id. For Kokoro (v1.1) this indexes voices.bin (0..102,
+    #: 103 speakers); for VITS (Melo) only sid=0 exists.
     sid: int = _env_int("TTS_SID", DEFAULT_SID)
-    #: VITS silence_scale; passed via GenerationConfig.
+    #: VITS silence_scale; passed via GenerationConfig. Kokoro ignores
+    #: it (defensive swallow in the engine), so it is harmless there.
     silence_scale: float = _env_float("TTS_SILENCE_SCALE", DEFAULT_SILENCE_SCALE)
     #: Queue + lane capacity. ``max_inflight = 1 + max_waiting``.
     max_waiting: int = _env_int("QUEUE_MAX_WAITING", QUEUE_MAX_WAITING)
@@ -196,6 +227,7 @@ class TtsConfig:
         self,
         *,
         model_dir: Optional[Path] = None,
+        variant: Optional[str] = None,
         threads: Optional[int] = None,
         workdir: Optional[Path] = None,
         bitrate: Optional[str] = None,
@@ -215,6 +247,7 @@ class TtsConfig:
         """
         return TtsConfig(
             model_dir=Path(model_dir) if model_dir is not None else self.model_dir,
+            variant=variant if variant is not None else self.variant,
             threads=threads if threads is not None else self.threads,
             workdir=Path(workdir) if workdir is not None else self.workdir,
             bitrate=bitrate if bitrate is not None else self.bitrate,

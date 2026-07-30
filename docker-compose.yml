@@ -58,14 +58,14 @@ services:
 
     environment:
       PYTHONUNBUFFERED: "1"
-      MODEL_DIR: "/models/vits-melo-tts-zh_en"
+      MODEL_DIR: "/models/kokoro-int8-multi-lang-v1_1"
       REPORTS_DIR: "/reports"
       THREADS: "${THREADS:-2}"
       ITERATIONS: "${ITERATIONS:-3}"
       STABILITY_ITERATIONS: "${STABILITY_ITERATIONS:-5}"
       WARMUP: "${WARMUP:-1}"
       BITRATE: "${BITRATE:-64k}"
-      VARIANT: "${VARIANT:-fp32 int8}"
+      VARIANT: "${VARIANT:-int8}"
       OMP_NUM_THREADS: "${THREADS:-2}"
       MKL_NUM_THREADS: "${THREADS:-2}"
 
@@ -119,7 +119,8 @@ services:
 
     environment:
       PYTHONUNBUFFERED: "1"
-      MODEL_DIR: "/models/vits-melo-tts-zh_en"
+      MODEL_DIR: "/models/kokoro-int8-multi-lang-v1_1"
+      VARIANT: "${VARIANT:-int8}"
       TTS_WORKDIR: "/tmp/mytts-tts"
       THREADS: "${THREADS:-2}"
       BITRATE: "${BITRATE:-64k}"

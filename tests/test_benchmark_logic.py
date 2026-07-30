@@ -316,6 +316,66 @@ class TestCheckModelFilesExtended:
 
 
 # ---------------------------------------------------------------------------
+# check_model_files -- Kokoro auto-detection
+# ---------------------------------------------------------------------------
+class TestCheckModelFilesKokoro:
+    """The Kokoro backend is selected when ``voices.bin`` is present.
+
+    These tests build a Kokoro-shaped directory (voices.bin + the
+    Kokoro auxiliary files, but WITHOUT the VITS-only files like
+    ``lexicon.txt``) and assert that ``check_model_files`` accepts it
+    via auto-detection, while an explicit ``model_type="vits"`` is
+    rejected -- proving the backend really switched, not that the
+    VITS file set happens to be satisfied.
+    """
+
+    KOKORO_AUX = [
+        "tokens.txt",
+        "lexicon-zh.txt",
+        "lexicon-us-en.txt",
+        "phone-zh.fst",
+        "date-zh.fst",
+        "number-zh.fst",
+    ]
+
+    def _populate_kokoro(self, tmp_path: Path, *, int8: bool = True) -> None:
+        """Kokoro dir with voices.bin + aux files + a properly sized ONNX.
+
+        No VITS-only files (e.g. ``lexicon.txt`` / ``phone.fst``) are
+        created, so a VITS detection would fail the required-file check.
+        """
+        (tmp_path / "voices.bin").write_bytes(b"\x00" * 1024)
+        for f in self.KOKORO_AUX:
+            (tmp_path / f).touch()
+        (tmp_path / "espeak-ng-data").mkdir()
+        (tmp_path / "dict").mkdir()
+        onnx = tmp_path / ("model.int8.onnx" if int8 else "model.onnx")
+        _make_sparse(onnx, INT8_TEST_SIZE if int8 else FP32_TEST_SIZE)
+
+    def test_autodetect_kokoro_int8_accepts(self, tmp_path: Path) -> None:
+        self._populate_kokoro(tmp_path, int8=True)
+        onnx = bm.check_model_files(tmp_path, "int8")
+        assert onnx.name == "model.int8.onnx"
+        onnx.unlink(missing_ok=True)
+
+    def test_autodetect_kokoro_rejects_vits(self, tmp_path: Path) -> None:
+        # A Kokoro-shaped dir must NOT satisfy the VITS required set.
+        self._populate_kokoro(tmp_path, int8=True)
+        with pytest.raises(FileNotFoundError):
+            bm.check_model_files(tmp_path, "int8", model_type="vits")
+
+    def test_kokoro_missing_onnx(self, tmp_path: Path) -> None:
+        (tmp_path / "voices.bin").write_bytes(b"\x00" * 1024)
+        for f in self.KOKORO_AUX:
+            (tmp_path / f).touch()
+        (tmp_path / "espeak-ng-data").mkdir()
+        (tmp_path / "dict").mkdir()
+        with pytest.raises(FileNotFoundError) as ei:
+            bm.check_model_files(tmp_path, "int8")
+        assert "model.int8.onnx" in str(ei.value)
+
+
+# ---------------------------------------------------------------------------
 # is_git_lfs_pointer
 # ---------------------------------------------------------------------------
 class TestIsLfsPointer:

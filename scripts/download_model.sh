@@ -1,70 +1,61 @@
 #!/usr/bin/env bash
 # ---------------------------------------------------------------------------
 # scripts/download_model.sh
-# Idempotently download + verify + extract the vits-melo-tts-zh_en model.
+# Idempotently download + verify + extract the kokoro-int8-multi-lang-v1_1
+# sherpa-onnx TTS model.
 #
 # Behavior contract:
 #   * Reads MODEL_URL (default: official sherpa-onnx release URL) and
-#     MODEL_DIR (default: ./models/vits-melo-tts-zh_en).
+#     MODEL_DIR (default: ./models/kokoro-int8-multi-lang-v1_1).
 #   * If MODEL_DIR already contains every required file AND a
 #     `.model.sha256` manifest exists, the manifest is verified against
 #     the on-disk files. On full agreement we exit 0 immediately.
-#   * If the manifest exists but verification fails (any file changed),
-#     the directory is wiped and re-downloaded.
+#   * If the manifest exists but verification fails, the directory is
+#     wiped and re-downloaded.
 #   * If the manifest is missing but all required files are present, we
 #     regenerate the manifest from the current on-disk contents and
-#     exit 0 (the files are presumed good; we have no reference to
-#     compare against).
+#     exit 0.
 #   * Otherwise downloads the tarball to a .partial file then atomically
 #     renames it to the final tarball path.
 #   * Self-computes the tarball's SHA-256 and stores it in
-#     <tarball>.sha256. We do NOT pretend an official upstream checksum
-#     exists -- the file we write is purely our own local audit trail.
-#   * If a previous tarball exists alongside a .sha256 file, the existing
-#     tarball is validated; on mismatch it is removed and re-downloaded.
-#   * After extraction into a staging directory, the script strictly verifies
-#     that every required file is present. If anything is missing, the
-#     staging directory is wiped and the script exits non-zero.
-#   * Detects the Git LFS pointer stub that the official tarball ships
-#     as `model.int8.onnx` (a ~133-byte text file) and replaces it with
-#     the real ONNX from Hugging Face, verified against the OID
-#     declared in the pointer itself. If the HF fetch fails, INT8 is
-#     marked unavailable (status file + non-zero exit) but the model
-#     directory remains in place so FP32 benchmarks still work.
-#   * Persists a `.model.sha256` manifest under MODEL_DIR (recomputed
-#     after any INT8 fix-up) and a `.int8_status` indicator that
-#     records whether the INT8 model is real or still a pointer.
+#     <tarball>.sha256. We do NOT claim an official upstream checksum --
+#     the file we write is purely our own local audit trail.
+#   * After extraction, strictly verifies that every required file is
+#     present. If anything is missing, the staging directory is wiped
+#     and the script exits non-zero.
+#   * The Kokoro int8 release ships a REAL model.int8.onnx (no Git LFS
+#     pointer stub), so there is no Hugging Face fallback fetch. We only
+#     sanity-check the file size: if it is suspiciously small the model
+#     is treated as unavailable and the script exits non-zero.
+#   * Persists a `.model.sha256` manifest under MODEL_DIR and a
+#     `.int8_status` indicator ("ok" / "unavailable").
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
-URL="${MODEL_URL:-https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-melo-tts-zh_en.tar.bz2}"
-TARGET_DIR="${MODEL_DIR:-./models/vits-melo-tts-zh_en}"
+URL="${MODEL_URL:-https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_1.tar.bz2}"
+TARGET_DIR="${MODEL_DIR:-./models/kokoro-int8-multi-lang-v1_1}"
 MANIFEST="$TARGET_DIR/.model.sha256"
 INT8_STATUS_FILE="$TARGET_DIR/.int8_status"
 
-# Real INT8 model is fetched from Hugging Face because the official
-# release tarball only carries a Git LFS pointer stub. The SHA-256
-# below is the OID declared by that pointer, so it is the de-facto
-# upstream checksum for the LFS-tracked blob.
-HF_INT8_URL="${HF_INT8_URL:-https://huggingface.co/csukuangfj/vits-melo-tts-zh_en/resolve/main/model.int8.onnx?download=true}"
-INT8_EXPECTED_SHA="${INT8_EXPECTED_SHA:-f085f5079e05f039b800aeb542f5253c26a303211b0c6465d0d9387977855a63}"
-INT8_EXPECTED_SIZE="${INT8_EXPECTED_SIZE:-53517430}"
-# Minimum size we treat as "real model, not stub". A genuine LFS
-# pointer is 100-300 bytes; the real INT8 model is ~51 MiB. 10 MiB
-# is generous but well clear of any realistic stub.
-INT8_MIN_SIZE="${INT8_MIN_SIZE:-10485760}"  # 10 MiB
+# Minimum size we treat as "real model, not stub". A genuine LFS pointer
+# is 100-300 bytes; the real Kokoro int8 model.int8.onnx is ~89 MiB.
+# 50 MiB is generous but well clear of any realistic stub.
+INT8_MIN_SIZE="${INT8_MIN_SIZE:-52428800}"  # 50 MiB
 
-# Required files (relative to TARGET_DIR). Both variants share the same
-# auxiliary files (lexicon, tokens, FSTs, dict/).
+# Required files (relative to TARGET_DIR) for Kokoro int8 multi-lang v1.1.
+# The int8 tarball ships model.int8.onnx (real, no LFS pointer) plus the
+# Kokoro auxiliary files. model.onnx (fp32) is NOT in this tarball; the
+# fp32 variant lives in kokoro-multi-lang-v1_1.tar.bz2 if ever needed.
 REQUIRED_FILES=(
-  "model.onnx"
   "model.int8.onnx"
+  "voices.bin"
   "tokens.txt"
-  "lexicon.txt"
-  "phone.fst"
-  "date.fst"
-  "number.fst"
-  "new_heteronym.fst"
+  "lexicon-zh.txt"
+  "lexicon-us-en.txt"
+  "phone-zh.fst"
+  "date-zh.fst"
+  "number-zh.fst"
+  "espeak-ng-data"
   "dict"
 )
 
@@ -76,14 +67,13 @@ file_size() {
   stat -c %s "$1" 2>/dev/null || stat -f %z "$1" 2>/dev/null || echo 0
 }
 
-# Returns 0 (true) if $1 looks like a Git LFS pointer stub. The
-# official tarball ships model.int8.onnx as exactly such a stub: a
-# ~133-byte text file beginning with the LFS spec URL.
+# Returns 0 (true) if $1 looks like a Git LFS pointer stub. Although the
+# Kokoro int8 release does not ship one, we keep this guard so a future
+# upstream change that re-introduces a pointer is caught early.
 is_lfs_pointer() {
   local f="$1"
   local sz
   sz=$(file_size "$f")
-  # Real LFS pointers are 100-300 bytes; refuse to even read larger files.
   if [[ "${sz:-0}" -gt 4096 ]]; then
     return 1
   fi
@@ -101,7 +91,7 @@ all_required_files_present() {
 }
 
 # Print sha256sum lines for every required entry under $1 to stdout.
-# Works for both regular files and the dict/ directory.
+# Works for both regular files and the dict/ / espeak-ng-data/ directories.
 compute_manifest() {
   local root="$1"
   (
@@ -156,7 +146,7 @@ if [[ -d "$TARGET_DIR" ]]; then
         rm -f "$MANIFEST.recompute.$$"
       fi
       if [[ $int8_ready -ne 1 ]]; then
-        log "Existing INT8 model is unavailable, invalid, or still an LFS pointer; rebuilding model directory to retry the verified INT8 download."
+        log "Existing INT8 model is unavailable, invalid, or still an LFS pointer; rebuilding model directory to retry."
       else
         log "$MANIFEST does not match current contents of $TARGET_DIR."
       fi
@@ -169,7 +159,7 @@ if [[ -d "$TARGET_DIR" ]]; then
       log "Done. Model installed at: $TARGET_DIR"
       exit 0
     else
-      log "Existing INT8 model is unavailable, invalid, or still an LFS pointer; rebuilding model directory to retry the verified INT8 download."
+      log "Existing INT8 model is unavailable, invalid, or still an LFS pointer; rebuilding model directory to retry."
       rm -rf "$TARGET_DIR"
     fi
   else
@@ -264,8 +254,8 @@ fi
 
 # The upstream tarball may unpack into a single subdirectory. Detect it.
 EXTRACTED_ROOT="$STAGE_DIR"
-if [[ -d "$STAGE_DIR/vits-melo-tts-zh_en" ]]; then
-  EXTRACTED_ROOT="$STAGE_DIR/vits-melo-tts-zh_en"
+if [[ -d "$STAGE_DIR/kokoro-int8-multi-lang-v1_1" ]]; then
+  EXTRACTED_ROOT="$STAGE_DIR/kokoro-int8-multi-lang-v1_1"
 fi
 
 # Strict verification: every required file/dir must be present.
@@ -286,84 +276,35 @@ mv "$EXTRACTED_ROOT" "$TARGET_DIR"
 rm -rf "$STAGE_DIR"
 
 # ---------------------------------------------------------------------------
-# 6) Detect a Git LFS pointer stub in model.int8.onnx.
-#
-# The official release tarball ships the INT8 checkpoint as a ~133-byte
-# text file (an LFS pointer that declares
-#   oid sha256:f085f5079e05f039b800aeb542f5253c26a303211b0c6465d0d9387977855a63
-#   size 53517430
-# ). The real ONNX blob is NOT in the tarball. We attempt to fetch the
-# real file from Hugging Face and replace the pointer atomically.
-#
-# If the HF fetch fails (no network, rate limit, etc.) we restore the
-# pointer so the directory is left in a complete, predictable state and
-# set INT8_STATUS="unavailable". The script then exits 1 so the
-# operator sees the gap clearly. FP32 benchmarks still work in this
-# state; INT8 benchmarks will fail with a clear error from the
-# check_model_files LFS / size check.
+# 6) INT8 sanity: the Kokoro int8 tarball ships a REAL model.int8.onnx,
+#    so no LFS replacement is needed. We only confirm it is not a
+#    suspiciously small stub (or an unexpected LFS pointer).
 # ---------------------------------------------------------------------------
 INT8_PATH="$TARGET_DIR/model.int8.onnx"
 INT8_STATUS="ok"
 
-if [[ -f "$INT8_PATH" ]] && is_lfs_pointer "$INT8_PATH"; then
-  log "model.int8.onnx is a Git LFS pointer (small stub), not the real model."
-  log "Attempting to download the real file from Hugging Face:"
-  log "  url:      $HF_INT8_URL"
-  log "  expected: sha256=$INT8_EXPECTED_SHA (size ~$INT8_EXPECTED_SIZE bytes)"
-
-  HF_PARTIAL="$INT8_PATH.hf.partial"
-  LFS_BACKUP="$INT8_PATH.lfs_pointer"
-
-  # Move the pointer aside so we can replace it atomically. If anything
-  # downstream fails we move the pointer back so the directory is
-  # never left in a half-baked state.
-  mv "$INT8_PATH" "$LFS_BACKUP"
-
-  if curl -fL --retry 3 --retry-delay 2 --connect-timeout 30 \
-        -o "$HF_PARTIAL" "$HF_INT8_URL" 2>/dev/null; then
-    actual=$(sha256sum "$HF_PARTIAL" | awk '{print $1}')
-    if [[ "$actual" == "$INT8_EXPECTED_SHA" ]]; then
-      log "Downloaded real model.int8.onnx; SHA-256 matches the OID from the LFS pointer."
-      mv "$HF_PARTIAL" "$INT8_PATH"
-      rm -f "$LFS_BACKUP"
-    else
-      log "ERROR: SHA-256 mismatch for the downloaded file."
-      log "  expected: $INT8_EXPECTED_SHA"
-      log "  actual:   $actual"
-      rm -f "$HF_PARTIAL"
-      mv "$LFS_BACKUP" "$INT8_PATH"  # restore the pointer
-      INT8_STATUS="unavailable"
-    fi
-  else
-    log "ERROR: Hugging Face download failed (network / auth / rate limit)."
-    rm -f "$HF_PARTIAL"
-    mv "$LFS_BACKUP" "$INT8_PATH"  # restore the pointer
-    INT8_STATUS="unavailable"
-  fi
-fi
-
-# Final size sanity: if model.int8.onnx is still suspiciously small
-# (e.g. the LFS replacement was attempted but somehow still tiny),
-# mark it unavailable rather than letting the benchmark fail later
-# with a confusing error.
 if [[ -f "$INT8_PATH" ]]; then
   sz=$(file_size "$INT8_PATH")
-  if [[ "${sz:-0}" -lt "$INT8_MIN_SIZE" ]]; then
+  if is_lfs_pointer "$INT8_PATH"; then
+    log "ERROR: model.int8.onnx is a Git LFS pointer (unexpected for Kokoro int8)."
+    INT8_STATUS="unavailable"
+  elif [[ "${sz:-0}" -lt "$INT8_MIN_SIZE" ]]; then
     log "WARNING: model.int8.onnx is only ${sz} bytes -- treating as unavailable."
     INT8_STATUS="unavailable"
   fi
+else
+  log "ERROR: model.int8.onnx is missing after extraction."
+  INT8_STATUS="unavailable"
 fi
 
-# Write the status file so the benchmark (and humans) can see it at
-# a glance without re-deriving the answer from the file size.
+# Write the status file so the benchmark (and humans) can see it at a
+# glance without re-deriving the answer from the file size.
 echo "$INT8_STATUS" > "$INT8_STATUS_FILE"
 log "INT8 status: $INT8_STATUS (recorded at $INT8_STATUS_FILE)"
 
 # ---------------------------------------------------------------------------
-# 7) Persist a per-file manifest. Done AFTER any INT8 fix-up so the
-#    manifest reflects the final on-disk state. (The tarball's LFS
-#    pointer hashes would otherwise be recorded as the "correct"
-#    contents, which is wrong.)
+# 7) Persist a per-file manifest. Done AFTER any fix-up so the manifest
+#    reflects the final on-disk state.
 # ---------------------------------------------------------------------------
 log "Computing per-file manifest under $MANIFEST"
 compute_manifest "$TARGET_DIR" > "$MANIFEST"
@@ -371,11 +312,9 @@ log "Wrote $(wc -l < "$MANIFEST") hash lines to $MANIFEST"
 
 # ---------------------------------------------------------------------------
 # 8) Final reporting and exit code.
-#    FP32 is always present and valid (the tarball ships the real
-#    model.onnx). INT8 may be unavailable if the HF fetch failed; we
-#    exit non-zero in that case so the operator sees the gap
-#    immediately, even though the model dir is on disk and FP32 will
-#    work.
+#    The Kokoro int8 model is the only variant in this tarball, and it is
+#    always present and valid when the download succeeds, so a non-ok
+#    status here means the download/extract itself failed.
 # ---------------------------------------------------------------------------
 if [[ "$INT8_STATUS" == "ok" ]]; then
   log "Done. Model installed at: $TARGET_DIR"
@@ -384,20 +323,13 @@ fi
 
 log ""
 log "================================================================="
-log "Model installation INCOMPLETE: FP32 OK, INT8 UNAVAILABLE."
+log "Model installation INCOMPLETE: INT8 UNAVAILABLE."
 log ""
 log "Reason:"
-log "  The official tarball ships model.int8.onnx as a 133-byte Git"
-log "  LFS pointer. The real blob could not be fetched from Hugging"
-log "  Face. See the lines above for the curl / sha256sum output."
+log "  model.int8.onnx is missing, an LFS pointer, or truncated."
 log ""
 log "Effect:"
-log "  - FP32 benchmarks (--variant fp32) WILL WORK."
-log "  - INT8 benchmarks (--variant int8) WILL FAIL with a clear"
-log "    error from the model's own LFS-pointer / size check."
-log ""
-log "To retry, re-run this script once network / Hugging Face access"
-log "is available, or set VARIANT=fp32 in the benchmark run to skip"
-log "INT8 entirely."
+log "  - The TTS service (which defaults to VARIANT=int8) WILL FAIL."
+log "  - Re-run this script once network access is available to retry."
 log "================================================================="
 exit 1

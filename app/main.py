@@ -106,14 +106,15 @@ class TtsRequest(BaseModel):
 class OpenaiTtsRequest(BaseModel):
     """Body of ``POST /v1/audio/speech`` -- OpenAI-compatible TTS.
 
-    Field mapping (``mytts`` only emits MP3 from a single FP32 voice; fields
+    Field mapping (``mytts`` only emits MP3 from one Kokoro voice; fields
     that do not apply are accepted but ignored):
 
     * ``model``           -- accepted, ignored (mytts has a single model).
     * ``input``           -- maps to ``text``; capped at ``MAX_TEXT_CHARS``
                              via Pydantic ``max_length`` (returns 422 on
                              over-limit, mirroring ``TtsRequest``).
-    * ``voice``           -- accepted, ignored (sid=0 is the only voice).
+    * ``voice``           -- accepted, ignored (Kokoro v1.1 has 103 voices
+                             addressed by ``sid``/TTS_SID, not by name).
     * ``response_format`` -- accepted as a free-form string; mytts always
                              returns ``audio/mpeg`` regardless of what the
                              client asked for. This silent downcast is
@@ -128,7 +129,10 @@ class OpenaiTtsRequest(BaseModel):
         max_length=MAX_TEXT_CHARS,
         description=f"UTF-8 text; 1..{MAX_TEXT_CHARS} chars after strip.",
     )
-    voice: str = Field(default="alloy", description="Ignored; sid=0 is the only voice.")
+    voice: str = Field(
+        default="alloy",
+        description="Ignored; Kokoro v1.1 exposes 103 voices via sid, not name.",
+    )
     response_format: str = Field(
         default="mp3",
         description="Always served as MP3; values other than 'mp3' are silently downcast.",
@@ -419,7 +423,7 @@ def create_app(
     app = FastAPI(
         title="mytts",
         version="0.4.0",
-        description="HTTP TTS service for sherpa-onnx VITS Melo zh_en (FP32).",
+        description="HTTP TTS service for sherpa-onnx Kokoro multi-lang v1.1 (INT8 by default).",
         lifespan=_lifespan,
     )
 

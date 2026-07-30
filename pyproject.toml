@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mytts"
 version = "0.2.0"
-description = "Phase 0+1: benchmark and HTTP TTS service for sherpa-onnx VITS Melo TTS (zh_en)"
+description = "Phase 0+1: benchmark and HTTP TTS service for sherpa-onnx Kokoro TTS (multi-lang v1.1)"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }

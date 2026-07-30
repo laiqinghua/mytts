@@ -1,4 +1,4 @@
-# mytts — sherpa-onnx VITS Melo TTS (zh_en)
+# mytts — sherpa-onnx Kokoro TTS (multi-lang v1.1)
 
 > **DO NOT RUN THIS PROJECT LOCALLY.** Both Phase 0 (benchmark) and
 > Phase 1 (HTTP service) are designed and validated to run only inside
@@ -10,12 +10,14 @@
 This repository contains two things on top of one image:
 
 * **Phase 0 — benchmark harness.** Measures the **FP32** and **INT8**
-  checkpoints of the `vits-melo-tts-zh_en` sherpa-onnx model for
-  memory envelope, RTF, and MP3 output size. One-shot: `docker compose
-  --profile benchmark run --rm benchmark`.
+  checkpoints of the `kokoro-int8-multi-lang-v1_1` sherpa-onnx model
+  (auto-detected Kokoro backend; a legacy `vits-melo-tts-zh_en` VITS
+  layout is also supported) for memory envelope, RTF, and MP3 output
+  size. One-shot: `docker compose --profile benchmark run --rm benchmark`.
 
 * **Phase 1 — long-running HTTP TTS service.** A FastAPI app built on
-  the same FP32 checkpoint. Exposes `POST /v1/tts`, `/live`, `/ready`,
+  the Kokoro int8 multi-lang backend (24000 Hz, 103 speakers, sid
+  0..102). Exposes `POST /v1/tts`, `/live`, `/ready`,
   `/health/live`, `/health/ready`, `/metrics`. Single inference lane,
   single `asyncio.Lock` + admission queue, background temp-file
   cleanup. Starts via `docker compose up -d tts`.
@@ -28,10 +30,9 @@ and the same image.
 ## 1. Prerequisites (host side)
 
 * Docker Engine ≥ 24 with the `compose` plugin.
-* Outbound HTTPS to:
-  * `github.com` (to fetch the model tarball), and
-  * `huggingface.co` (to fetch the real `model.int8.onnx`; the
-    official tarball ships it as a Git LFS pointer stub).
+* Outbound HTTPS to `github.com` (to fetch the Kokoro model tarball).
+  A Hugging Face fetch is no longer required -- the Kokoro int8 tarball
+  ships a real `model.int8.onnx` (no Git LFS pointer stub).
 * ~1.5 GB of free disk for the model + the Docker image + a few hundred
   MB of headroom for the `/reports` and `/tmp/mytts-tts` mounts.
 * The `reports/` and `/tmp/mytts-tts` directories on the host must be
@@ -45,11 +46,11 @@ The model is **mounted read-only** into the container; it is never
 `COPY`-ed into the image.
 
 ```bash
-# Default location: ./models/vits-melo-tts-zh_en
+# Default location: ./models/kokoro-int8-multi-lang-v1_1
 ./scripts/download_model.sh
 
 # Or override the destination:
-MODEL_DIR=/srv/models/vits-melo-tts-zh_en ./scripts/download_model.sh
+MODEL_DIR=/srv/models/kokoro-int8-multi-lang-v1_1 ./scripts/download_model.sh
 ```
 
 The script is **idempotent** and tamper-aware: on every run it
@@ -58,32 +59,26 @@ it exits 0 immediately; on mismatch it wipes and re-downloads. If the
 manifest is missing it is regenerated and the script exits 0 (next run
 will then verify against it).
 
-### 2.1 The INT8 LFS-pointer gotcha
+### 2.1 Kokoro int8 has no LFS-pointer gotcha
 
-The official release tarball ships `model.int8.onnx` as a **133-byte
-Git LFS pointer stub** (text, not a real model). The downloader
-detects this automatically, fetches the real blob from
-`https://huggingface.co/csukuangfj/vits-melo-tts-zh_en/resolve/main/model.int8.onnx?download=true`,
-verifies its SHA-256 against the OID declared by the pointer itself
-(`f085f5079e05f039b800aeb542f5253c26a303211b0c6465d0d9387977855a63`),
-and atomically replaces the pointer.
+Unlike the legacy `vits-melo-tts-zh_en` checkpoint, the Kokoro int8
+tarball (`kokoro-int8-multi-lang-v1_1.tar.bz2`) ships a **real**
+`model.int8.onnx` (~89 MiB) directly -- there is no Git LFS pointer
+stub to work around, and no Hugging Face fallback fetch. The downloader
+verifies the file set, recomputes a local per-file SHA-256 manifest
+(`.model.sha256`), and checks `model.int8.onnx` against a minimum
+size so a truncated download is caught.
 
-If the Hugging Face fetch fails (no network, rate-limited, auth
-required), the script restores the LFS pointer so the directory stays
-in a complete, predictable state, writes `unavailable` to
-`.int8_status` under `MODEL_DIR`, and exits non-zero. In that state:
+If the download or size check fails, the script writes `unavailable`
+to `.int8_status` under `MODEL_DIR` and exits non-zero. In that state:
 
-* FP32 benchmarks / the FP32 TTS service **work**.
-* INT8 benchmarks **fail** with a clear error from the model's own
-  size / LFS-pointer check.
+* The TTS service (which defaults to `VARIANT=int8`) **fails** until the
+  model is re-fetched.
 * Re-running `scripts/download_model.sh` once network access is
-  available will retry the HF fetch.
+  available will retry.
 
 The downloader does **not** claim an official upstream checksum; the
-saved `.sha256` and `.model.sha256` are local audit trails only. The
-INT8 OID is treated as a content-addressed checksum because that is
-what Git LFS uses; it is the only way to verify a real download
-against a known-good blob in the absence of a signed release.
+saved `.sha256` and `.model.sha256` are local audit trails only.
 
 ---
 
@@ -329,9 +324,9 @@ Request body (only `input` is required; `speed` default is 1.0):
 
 | Field            | Type   | Default   | Notes                                               |
 | ---------------- | ------ | --------- | --------------------------------------------------- |
-| `model`          | string | `tts-1`   | Accepted, ignored (single FP32 model).              |
+| `model`          | string | `tts-1`   | Accepted, ignored (single Kokoro model).             |
 | `input`          | string | required  | ≤ 2000 UTF-8 chars.                                 |
-| `voice`          | string | `alloy`   | Accepted, ignored (sid=0 only).                     |
+| `voice`          | string | `alloy`   | Accepted, ignored (Kokoro v1.1 has 103 voices, sid 0..102). |
 | `response_format`| string | `mp3`     | Accepted; output is always `audio/mpeg` MP3.        |
 | `speed`          | number | `1.0`     | Range `[0.25, 4.0]`; clamped to `[0.7, 1.5]` silently. |
 
@@ -386,11 +381,11 @@ extra ffmpeg invocation is needed.
 | `FFMPEG_TIMEOUT_S`           | `60`               | ffmpeg subprocess finalisation timeout. The only bounded wait.         |
 | `QUEUE_MAX_WAITING`          | `8`                | Max requests waiting in the queue. `(9+)` -> HTTP 429 immediately.      |
 | `INTER_SEGMENT_SILENCE_MS`   | `100`              | Silence between segments in ms (0 disables).                            |
-| `WARMUP_ENABLED`             | `1` (true)         | Run a short Chinese warmup at startup before accepting requests.        |
+| `WARMUP_ENABLED`             | `0` (false)        | Run a short warmup at startup before accepting requests.                |
 | `WARMUP_TEXT`                | `今天天气很好。`     | The text used for the warmup.                                           |
 | `TEMP_FILE_TTL_S`            | `600`              | Stale `*.tmp.mp3` reaped on startup after this age.                     |
-| `TTS_SID`                    | `0`                | Speaker id (Melo zh_en has only sid=0).                                 |
-| `TTS_SILENCE_SCALE`          | `0.2`              | VITS silence_scale; passed via GenerationConfig.                        |
+| `TTS_SID`                    | `0`                | Speaker id; Kokoro v1.1 has 103 speakers (sid 0..102).                   |
+| `TTS_SILENCE_SCALE`          | `0.2`              | VITS silence_scale via GenerationConfig (Kokoro ignores it).            |
 | `TTS_WORKDIR`                | `/tmp/mytts-tts`   | Per-request scratch directory.                                          |
 | `TTS_HOST_PORT`              | `8000`             | Host port mapping (compose `ports:`).                                   |
 | `OMP_NUM_THREADS`            | `THREADS`          | OpenMP thread pool size.                                                |
@@ -498,7 +493,7 @@ Every JSON report has the same top-level shape:
   "config":  { "variant": "fp32", "threads": 2, "iterations": 3,
                "warmup": 1, "speed": 1.0, "silence_scale": 0.2,
                "keep_warmup_mp3": false, ... },
-  "model":   { "onnx_path": "...", "sample_rate": 44100,
+  "model":   { "onnx_path": "...", "sample_rate": 24000,
                "load_time_s": 1.23 },
   "memory":  { "rss_before_load_bytes": 12345678,
                "rss_after_load_bytes":  45678901,
@@ -636,7 +631,7 @@ docker compose run --rm tts python -m pytest -q /app/tests
 │   ├── __init__.py
 │   ├── config.py            # constants + env-var overrides
 │   ├── text.py              # pure text segmentation
-│   ├── engine.py            # sherpa_onnx.OfflineTts wrapper (FP32)
+│   ├── engine.py            # sherpa_onnx.OfflineTts wrapper (Kokoro multi-lang v1.1 / VITS)
 │   ├── service.py           # single-lane queue + ffmpeg glue
 │   └── main.py              # FastAPI app: routes, lifespan, metrics
 ├── scripts/
