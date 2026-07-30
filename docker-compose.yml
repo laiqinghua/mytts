@@ -1,0 +1,165 @@
+# mytts docker-compose.
+#
+# Two services share the same image (see Dockerfile):
+#
+#   * `benchmark` -- gated behind the `benchmark` profile, runs the
+#                    Phase 0 one-shot benchmark driver and exits.
+#
+#   * `tts`       -- long-running HTTP TTS service. Listens on host
+#                    port 8000, serves POST /v1/tts, /live, /ready,
+#                    /metrics. Auto-restarts unless explicitly stopped.
+#
+# Both run as the host's UID:GID (default 1000:1000) so bind-mounted
+# host directories (./models, ./reports, /tmp/mytts-tts) are writable
+# without `chmod 0777`.
+#
+# Quick start (host side):
+#   mkdir -p reports /tmp/mytts-tts
+#   chown -R "$(id -u)":"$(id -g)" reports /tmp/mytts-tts
+#   ./scripts/download_model.sh
+#   HOST_UID=$(id -u) HOST_GID=$(id -g) docker compose up -d --build tts
+#   curl -sS http://localhost:8000/ready | jq
+#   curl -sS -X POST http://localhost:8000/v1/tts \
+#        -H 'Content-Type: application/json' \
+#        -d '{"text": "你好世界"}' --output /tmp/out.mp3
+#   docker compose logs -f tts
+#   docker compose down
+
+services:
+  # -------------------------------------------------------------------------
+  # Phase 0 benchmark (one-shot, gated behind the `benchmark` profile).
+  # -------------------------------------------------------------------------
+  benchmark:
+    profiles: ["benchmark"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mytts:phase0
+    container_name: mytts-phase0-benchmark
+    init: true                # PID 1 reap; clean signal handling
+    restart: "no"             # one-shot; do not loop on failure
+
+    # Run the container as the HOST's UID/GID (default 1000:1000). The
+    # compose `user:` directive overrides the in-image USER, mapping the
+    # host user into the container.
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+
+    # The image's CMD is the phase-0 driver; we restate it explicitly here
+    # so the effective command is unambiguous and ad-hoc overrides
+    # (`docker compose run benchmark python -m pytest -q /app/tests`)
+    # replace this value cleanly without colliding with an ENTRYPOINT.
+    command: ["/app/scripts/run_phase0.sh"]
+
+    # No memory limit on the first run: we want to observe the natural
+    # envelope before deciding on a hard cap. CPU shares are left at the
+    # default (1024) so the host scheduler decides.
+    # mem_limit:  # intentionally NOT set for phase 0
+    #   ...
+
+    environment:
+      PYTHONUNBUFFERED: "1"
+      MODEL_DIR: "/models/vits-melo-tts-zh_en"
+      REPORTS_DIR: "/reports"
+      THREADS: "${THREADS:-2}"
+      ITERATIONS: "${ITERATIONS:-3}"
+      STABILITY_ITERATIONS: "${STABILITY_ITERATIONS:-5}"
+      WARMUP: "${WARMUP:-1}"
+      BITRATE: "${BITRATE:-64k}"
+      VARIANT: "${VARIANT:-fp32 int8}"
+      OMP_NUM_THREADS: "${THREADS:-2}"
+      MKL_NUM_THREADS: "${THREADS:-2}"
+
+    volumes:
+      # Model is mounted read-only; the container must not be able to mutate it.
+      - ./models:/models:ro
+      # Reports are written here and persist on the host after the container exits.
+      - ./reports:/reports
+
+    tty: false
+    stdin_open: false
+
+  # -------------------------------------------------------------------------
+  # Phase 1 long-running TTS service.
+  # -------------------------------------------------------------------------
+  tts:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mytts:tts
+    container_name: mytts-tts
+
+    # Run as the host user so bind mounts are writable without 0777.
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+
+    # No ENTRYPOINT in the image; this command overrides the default.
+    # Single uvicorn worker: the sherpa_onnx engine is in-process state
+    # and cannot be safely shared across worker processes.
+    command:
+      - "uvicorn"
+      - "app.main:app"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8000"
+      - "--workers"
+      - "1"
+      - "--log-level"
+      - "info"
+
+    init: true
+    restart: unless-stopped
+
+    # Hard cap matching the Phase 0 envelope: <1 GiB RSS working set,
+    # up to 2 GiB swap so a transient page-fault storm doesn't OOM-kill.
+    mem_limit: 1g
+    memswap_limit: 2g
+    # Pin to 3 host CPUs; sherpa_onnx uses 2 internal threads (configured
+    # via THREADS env), the third is for ffmpeg + asyncio.
+    cpus: "3.0"
+
+    ports:
+      - "${TTS_HOST_PORT:-8000}:8000"
+
+    environment:
+      PYTHONUNBUFFERED: "1"
+      MODEL_DIR: "/models/vits-melo-tts-zh_en"
+      TTS_WORKDIR: "/tmp/mytts-tts"
+      THREADS: "${THREADS:-2}"
+      BITRATE: "${BITRATE:-64k}"
+      FFMPEG_TIMEOUT_S: "${FFMPEG_TIMEOUT_S:-600}"
+      TEMP_FILE_TTL_S: "${TEMP_FILE_TTL_S:-600}"
+      QUEUE_MAX_WAITING: "${QUEUE_MAX_WAITING:-8}"
+      # Default: no warmup. Set both WARMUP_ENABLED=1 AND a non-empty
+      # WARMUP_TEXT on the host to opt in to a startup warmup.
+      WARMUP_ENABLED: "${WARMUP_ENABLED:-0}"
+      WARMUP_TEXT: "${WARMUP_TEXT:-}"
+      INTER_SEGMENT_SILENCE_MS: "${INTER_SEGMENT_SILENCE_MS:-120}"
+      TTS_SID: "${TTS_SID:-0}"
+      TTS_SILENCE_SCALE: "${TTS_SILENCE_SCALE:-0.2}"
+      OMP_NUM_THREADS: "${THREADS:-2}"
+      MKL_NUM_THREADS: "${THREADS:-2}"
+
+    volumes:
+      # Model mounted read-only.
+      - ./models:/models:ro
+      # Per-request scratch directory must be writable from inside the
+      # container so BackgroundTask unlinks work. Host side must exist
+      # and be owned by the host user (see the Quick start above).
+      - /tmp/mytts-tts:/tmp/mytts-tts
+
+    healthcheck:
+      # /ready is the real readiness probe -- it returns 200 only
+      # AFTER the engine is loaded AND the startup warmup has
+      # completed. Using /ready (rather than /live) means the
+      # orchestrator only routes traffic when the service is
+      # actually able to serve it; the model load + warmup can
+      # easily take more than the default 30s grace period on
+      # a small VPS, hence the 60s start_period below.
+      test: ["CMD-SHELL", "python -c 'import urllib.request,sys; r=urllib.request.urlopen(\"http://127.0.0.1:8000/ready\", timeout=2); sys.exit(0 if r.status==200 else 1)'"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+    tty: false
+    stdin_open: false

@@ -1,0 +1,32 @@
+# Reduce Docker build context: keep image small, never ship model or reports.
+.git
+.gitignore
+.venv
+venv
+__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+.coverage
+htmlcov
+.mypy_cache
+.ruff_cache
+
+# Don't ship the model into the image (mounted at runtime as :ro).
+models
+*.tar.bz2
+*.tar.bz2.partial
+*.tar.bz2.sha256
+
+# Don't ship benchmark outputs.
+reports
+*.mp3
+
+# Editor / OS junk
+.DS_Store
+.vscode
+.idea
+
+# Docs / readme (already in repo, no need to re-copy, but cheap; keep them)
+# README.md
+# pyproject.toml

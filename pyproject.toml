@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mytts"
+version = "0.2.0"
+description = "Phase 0+1: benchmark and HTTP TTS service for sherpa-onnx VITS Melo TTS (zh_en)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [
+    { name = "mytts maintainers" },
+]
+# Phase 0 deliberately pins sherpa-onnx and the prebuilt binary wheel.
+# torch is intentionally NOT included (sherpa-onnx-bin CPU build is sufficient).
+# Phase 1 adds FastAPI + uvicorn for the long-running TTS HTTP service.
+# PyTorch, Redis, and any database driver are intentionally excluded.
+dependencies = [
+    "sherpa-onnx==1.13.4",
+    "sherpa-onnx-bin==1.13.4",
+    "numpy>=1.24,<3",
+    "psutil>=5.9,<6",
+    "fastapi>=0.110,<1.0",
+    "uvicorn[standard]>=0.27,<1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4,<9",
+    "httpx>=0.27,<1.0",   # FastAPI TestClient backend
+]
+
+[tool.setuptools]
+# The package layout: scripts/ + app/. Both ship in the wheel.
+packages = ["app"]
+
+[tool.pytest.ini_options]
+minversion = "7.4"
+testpaths = ["tests"]
+addopts = "-ra -q"
