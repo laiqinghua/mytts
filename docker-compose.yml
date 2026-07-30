@@ -113,9 +113,6 @@ services:
     # up to 2 GiB swap so a transient page-fault storm doesn't OOM-kill.
     mem_limit: 1g
     memswap_limit: 2g
-    # Pin to 3 host CPUs; sherpa_onnx uses 2 internal threads (configured
-    # via THREADS env), the third is for ffmpeg + asyncio.
-    cpus: "3.0"
 
     ports:
       - "${TTS_HOST_PORT:-8000}:8000"

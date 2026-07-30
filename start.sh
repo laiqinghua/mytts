@@ -24,6 +24,7 @@ echo "[start] docker compose build tts..."
 HOST_UID="$(id -u)" HOST_GID="$(id -g)" docker compose build tts
 
 echo "[start] docker compose up -d tts..."
+echo "[start] no CPU cap; sherpa_onnx uses THREADS=${THREADS:-2}"
 HOST_UID="$(id -u)" HOST_GID="$(id -g)" docker compose up -d tts
 
 echo "[start] waiting for /ready ..."

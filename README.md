@@ -400,8 +400,11 @@ The container's memory and CPU caps live in `docker-compose.yml`:
 * `mem_limit: 1g`, `memswap_limit: 2g` — the hard `< 1 GiB` RSS
   ceiling from Phase 0 is enforced as a hard cap; swap is allowed
   up to 2 GiB so a transient page-fault storm doesn't OOM-kill.
-* `cpus: "3.0"` — pin to 3 host CPUs. Two are for sherpa_onnx (via
-  `THREADS=2`), the third is for ffmpeg + the asyncio loop.
+* No `cpus:` cap — Docker rejects `cpus` values larger than the host
+  CPU count, so a hard pin to `3.0` would refuse to start on a 2-CPU
+  host. CPU usage is bounded by the `THREADS` env var instead (default
+  `2`), which caps sherpa_onnx internal threads; the host scheduler
+  handles the rest.
 
 The `HEALTHCHECK` uses `/ready` (not `/live`), with `start_period:
 60s`. This is because the engine load + the optional Chinese warmup
