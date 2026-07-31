@@ -360,6 +360,71 @@ curl -X POST http://localhost:8000/v1/tts \
   --output out.mp3
 ```
 
+### 5.6.2 Voices (音色)
+
+The service is built on **Kokoro multi-lang v1.1**, which exposes
+**103 speaker slots (`sid` 0..102)** spanning roughly 10 languages.
+A voice is specified in one of two ways:
+
+1. **By name** -- only on the OpenAI-compatible endpoint
+   `POST /v1/audio/speech` via the `voice` field. A Kokoro named voice
+   (e.g. `af_heart`, `zf_xiaoxiao`) is resolved to a `sid` by
+   `app.voices.resolve_voice_sid`. Unknown names fall back to the
+   deployment default `TTS_SID` (they do **not** return 422).
+2. **By integer slot** -- on **both** endpoints:
+   * `POST /v1/tts` takes an `sid` integer field (`0..102`);
+   * `POST /v1/audio/speech` accepts an integer `voice` string
+     (e.g. `"48"`).
+   The integer `sid` is always authoritative and exact.
+
+#### Named voices (sid 0..49)
+
+The first 50 entries of `voices.bin` carry the well-known published
+names, in the canonical Kokoro `VOICES` order. `sid` 50..102 are
+multilingual v1.1 extension embeddings selectable by integer index
+only.
+
+> **Integer `sid` is always authoritative.** The name→sid table below
+> depends on the exact model build. If a future build reorders
+> `voices.bin`, the names may shift, but integer selection still hits
+> the real embedding. To verify a name's `sid` against a specific
+> checkout, run the upstream `kokoro` package's `VOICES` tuple or
+> `speech kokoro --list-voices` against that model directory.
+
+| Language | Prefix | Named voices (sid) |
+| --- | --- | --- |
+| American English (female) | `af_` | alloy(0), aoede(1), bella(2), **heart(3)**, jessica(4), kore(5), nicole(6), nova(7), river(8), sarah(9), sky(10) |
+| American English (male) | `am_` | adam(11), echo(12), eric(13), fenrir(14), liam(15), michael(16), onyx(17), puck(18), santa(19) |
+| British English (female) | `bf_` | alice(20), emma(21), isabella(22), lily(23) |
+| British English (male) | `bm_` | daniel(24), fable(25), george(26), lewis(27) |
+| Spanish (female) | `ef_` | dora(28) |
+| Spanish (male) | `em_` | alex(29), santa(30) |
+| French | `ff_` | siwis(31) |
+| Hindi (female) | `hf_` | alpha(32), beta(33) |
+| Hindi (male) | `hm_` | omega(34), psi(35) |
+| Italian (female) | `if_` | sara(36) |
+| Italian (male) | `im_` | nicola(37) |
+| Japanese (female) | `jf_` | alpha(38), gongitsune(39), nezumi(40), tebukuro(41) |
+| Japanese (male) | `jm_` | kumo(42) |
+| Brazilian Portuguese (female) | `pf_` | dora(43) |
+| Brazilian Portuguese (male) | `pm_` | alex(44), santa(45) |
+| Mandarin Chinese (female) | `zf_` | xiaobei(46), xiaoni(47), **xiaoxiao(48)**, xiaoyi(49) |
+| Mandarin Chinese (male) | `zm_` | (no published name; select by integer `sid` in 50..102) |
+
+#### Default voice
+
+When no voice is specified, the speaker is taken from the `TTS_SID`
+environment variable (default `0` → `af_alloy`). Note a subtle
+endpoint difference:
+
+* `POST /v1/tts` with no `sid` → deployment default `TTS_SID`
+  (default `0`, i.e. `af_alloy`).
+* `POST /v1/audio/speech` with no `voice` → `af_heart` (sid 3), because
+  the Pydantic default is filled in before `resolve_voice_sid` runs.
+
+If you suspect a wrong voice, first check which endpoint the client
+hit.
+
 ### 5.7 Concurrency model (single-lane, queue-bounded)
 
 The service enforces a hard single-lane invariant on the sherpa_onnx
