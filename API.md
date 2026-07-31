@@ -6,7 +6,7 @@
 |---|---|
 | 基础 URL | `http://<host>:8000` |
 | 内容类型 | `application/json` |
-| 音频格式 | `audio/mpeg`（MP3, 64 kbps, 44.1 kHz, mono） |
+| 音频格式 | `audio/mpeg`（MP3, 64 kbps, 24 kHz, mono） |
 | 认证 | 无（内部服务，无认证） |
 
 ---
@@ -35,7 +35,7 @@ OpenAI TTS 协议兼容接口。内部降级为原始 TTS 引擎，始终返回 
 |---|---|---|---|---|
 | `model` | string | 是 | — | 模型标识（如 `tts-1`, `tts-1-hd`），仅做接收，不影响逻辑 |
 | `input` | string | 是 | — | 输入文本，最长 2000 字符 |
-| `voice` | string | 是 | — | 音色标识（如 `alloy`, `coral`, `echo`, `marin`, `cedar`），实际使用默认音色（sid=0） |
+| `voice` | string | 否 | `af_heart` | Kokoro 音色名（如 `af_heart`、`zf_xiaoxiao`）或整数 sid 字符串（`0`..`102`）；映射到说话人槽位。未知名 / 越界回退到部署默认音色 `TTS_SID`。 |
 | `response_format` | string | 否 | `mp3` | 请求的格式，**无论填什么值都返回 MP3**（静默降级） |
 | `speed` | number | 否 | `1.0` | 语速，范围 `[0.25, 4.0]`（超出 `[0.7, 1.5]` 时被 clamp） |
 
@@ -62,7 +62,7 @@ curl -X POST http://localhost:8000/v1/audio/speech \
   -d '{
     "model": "tts-1",
     "input": "测试文本内容",
-    "voice": "alloy",
+    "voice": "zf_xiaoxiao",
     "speed": 1.0
   }' \
   -o output.mp3
@@ -75,7 +75,7 @@ curl -X POST http://localhost:8000/v1/audio/speech \
   -d '{
     "model": "tts-1",
     "input": "你好 world",
-    "voice": "alloy",
+    "voice": "af_heart",
     "response_format": "opus",
     "speed": 1.2
   }' \
@@ -94,20 +94,63 @@ curl -X POST http://localhost:8000/v1/audio/speech \
 |---|---|---|---|---|
 | `text` | string | 是 | — | 输入文本，最长 2000 字符 |
 | `speed` | number | 否 | `1.0` | 语速，范围 `[0.7, 1.5]` |
+| `sid` | integer | 否 | 部署默认（`TTS_SID`） | 说话人槽位（Kokoro `0`..`102`，共 103 个）；省略则用 `TTS_SID`。越界返回 `422`。 |
 
 ### 响应
 
 - **200 OK**: `Content-Type: audio/mpeg`，MP3 二进制数据。
 - **4xx / 5xx**: JSON 错误详情。
 
+### 错误码
+
+| 状态码 | 含义 |
+|---|---|
+| `422` | `text` 超过 2000 字符，或 `speed` 超出 `[0.7, 1.5]`，或 `sid` 越界（不在 `0..102`） |
+| `429` | 服务繁忙，队列已满 |
+| `500` | 推理失败 |
+
 ### 示例
 
 ```bash
+# 使用部署默认音色（TTS_SID）
 curl -X POST http://localhost:8000/v1/tts \
   -H "Content-Type: application/json" \
   -d '{"text": "测试文本", "speed": 1.0}' \
   -o output.mp3
+
+# 按说话人槽位直选中文女声（sid=48 对应 zf_xiaoxiao）
+curl -X POST http://localhost:8000/v1/tts \
+  -H "Content-Type: application/json" \
+  -d '{"text": "测试文本", "speed": 1.0, "sid": 48}' \
+  -o output.mp3
 ```
+
+---
+
+## 音色（Voices）
+
+本服务基于 Kokoro multi-lang v1.1，提供 **103 个说话人槽位（`sid` 0..102）**，覆盖约 10 种语言。音色可通过两种途径指定：
+
+1. **按名字（仅 OpenAI 端点 `/v1/audio/speech` 的 `voice` 字段）**：传入 Kokoro 具名音色，由 `app.voices.resolve_voice_sid` 映射到 `sid`。未知名回退到部署默认 `TTS_SID`。
+2. **按整数槽位（两个端点均支持）**：`/v1/tts` 的 `sid` 字段，或 `/v1/audio/speech` 的 `voice` 传整数串（如 `"48"`）。整数 `sid` 始终权威且精确。
+
+### 具名音色示例（sid 0..49）
+
+> 下表为 `voices.bin` 前 50 个具名音色按官方顺序的映射。sid 50..102 为 multilingual 扩展嵌入，仅按整数选取。注意：名字→sid 映射依赖具体模型构建，**整数 `sid` 永远准确**；若需精确核对某名字对应的 sid，可在目标模型目录用上游 `kokoro` 包的 `VOICES` 元组确认。
+
+| 语言 | 前缀 | 具名音色（示例） |
+|---|---|---|
+| 美式英语（女） | `af_` | alloy, aoede, bella, **heart**, jessica, kore, nicole, nova, river, sarah, sky |
+| 美式英语（男） | `am_` | adam, echo, eric, fenrir, liam, michael, onyx, puck, santa |
+| 英式英语（女） | `bf_` | alice, emma, isabella, lily |
+| 英式英语（男） | `bm_` | daniel, fable, george, lewis |
+| 西班牙 / 法 / 印地 / 意 / 日 / 巴西葡语 | `e_`/`f_`/`h_`/`i_`/`j_`/`p_` | 各语言均有男女多档（如 `ff_siwis`、`hf_alpha`、`jf_alpha`、`pf_dora`） |
+| 中文普通话（女） | `zf_` | xiaobei, xiaoni, **xiaoxiao**(48), xiaoyi |
+| 中文普通话（男） | `zm_` | yunjian, yunxi, yunxia, yunyang |
+
+### 默认音色
+
+未显式指定时，使用环境变量 `TTS_SID`（默认 `0`）对应的说话人。
 
 ---
 

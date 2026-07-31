@@ -89,7 +89,9 @@ class FakeEngine:
         self._in_flight += 1
         self._max_in_flight = max(self._max_in_flight, self._in_flight)
         try:
-            self.calls.append({"text": text, "speed": float(speed), "sid": int(sid)})
+            # Mirror the real engine: None means "use the default sid".
+            sid_val = 0 if sid is None else int(sid)
+            self.calls.append({"text": text, "speed": float(speed), "sid": sid_val})
             if self._delay > 0:
                 time.sleep(self._delay)
             if self._raise is not None:
@@ -732,17 +734,74 @@ class TestOpenaiCompatibleSpeech:
             })
         assert r.status_code == 200
 
-    def test_voice_does_not_affect_sid(self, tmp_path: Path) -> None:
-        """Voice field is ignored -- engine always sees sid=0."""
+    def test_voice_name_maps_to_sid(self, tmp_path: Path) -> None:
+        """A known Kokoro voice name is resolved to its canonical sid."""
         engine = FakeEngine()
         app = _make_app(tmp_path, engine=engine)
         with TestClient(app) as client:
             client.post("/v1/audio/speech", json={
-                "model": "anything", "input": "你好",
-                "voice": "anything-special", "speed": 1.0,
+                "model": "any", "input": "你好",
+                "voice": "zf_xiaoxiao", "speed": 1.0,
             })
-        assert len(engine.calls) >= 1
+        assert engine.calls[0]["sid"] == 48  # zf_xiaoxiao -> 48
+
+    def test_voice_integer_string_maps_to_sid(self, tmp_path: Path) -> None:
+        """A bare integer voice string is treated as a direct sid."""
+        engine = FakeEngine()
+        app = _make_app(tmp_path, engine=engine)
+        with TestClient(app) as client:
+            client.post("/v1/audio/speech", json={
+                "model": "any", "input": "你好",
+                "voice": "31", "speed": 1.0,
+            })
+        assert engine.calls[0]["sid"] == 31
+
+    def test_unknown_voice_falls_back_to_default_sid(
+        self, tmp_path: Path,
+    ) -> None:
+        """An unrecognised voice name falls back to the deployment default
+        (TTS_SID=0 unless overridden) rather than erroring."""
+        engine = FakeEngine()
+        app = _make_app(tmp_path, engine=engine)
+        with TestClient(app) as client:
+            client.post("/v1/audio/speech", json={
+                "model": "any", "input": "你好",
+                "voice": "not-a-real-voice", "speed": 1.0,
+            })
         assert engine.calls[0]["sid"] == 0
+
+    def test_tts_endpoint_accepts_sid(self, tmp_path: Path) -> None:
+        """POST /v1/tts honours an explicit ``sid`` speaker slot."""
+        engine = FakeEngine()
+        app = _make_app(tmp_path, engine=engine)
+        with TestClient(app) as client:
+            r = client.post("/v1/tts", json={
+                "text": "你好", "speed": 1.0, "sid": 48,
+            })
+        assert r.status_code == 200, r.text
+        assert engine.calls[0]["sid"] == 48
+
+    def test_tts_endpoint_sid_omitted_uses_default(
+        self, tmp_path: Path,
+    ) -> None:
+        """POST /v1/tts without ``sid`` uses the default slot (sid=0)."""
+        engine = FakeEngine()
+        app = _make_app(tmp_path, engine=engine)
+        with TestClient(app) as client:
+            r = client.post("/v1/tts", json={"text": "你好", "speed": 1.0})
+        assert r.status_code == 200
+        assert engine.calls[0]["sid"] == 0
+
+    def test_tts_endpoint_sid_out_of_range_rejected(
+        self, tmp_path: Path,
+    ) -> None:
+        """``sid`` beyond KOKORO_SID_MAX is rejected by Pydantic (422)."""
+        app = _make_app(tmp_path)
+        with TestClient(app) as client:
+            r = client.post("/v1/tts", json={
+                "text": "你好", "speed": 1.0, "sid": 999,
+            })
+        assert r.status_code == 422
 
     def test_counters_incremented(self, tmp_path: Path) -> None:
         metrics = Metrics()

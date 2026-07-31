@@ -284,14 +284,18 @@ Request body:
 ```json
 {
   "text": "string, UTF-8, 1..2000 chars after strip (Pydantic max_length=2000)",
-  "speed": 0.7..1.5  (default 1.0)
+  "speed": 0.7..1.5  (default 1.0),
+  "sid": 0..102  (optional, default: deployment TTS_SID; Kokoro speaker slot)
 }
 ```
 
-**Only `text` and `speed` are accepted.** Bitrate is a server-side
-deployment knob pinned at 64 kbps; clients cannot override it via the
-request body (Pydantic's default extra-field behaviour ignores the
-field, and the encode still uses 64k).
+`text` and `speed` are required-position semantics; `sid` is an
+**optional** speaker slot for the Kokoro model (0..102, 103 speakers).
+Omit it to use the deployment default (`TTS_SID`). Out-of-range `sid`
+is rejected with `422`. Bitrate remains a server-side deployment knob
+pinned at 64 kbps; clients cannot override it via the request body
+(Pydantic's default extra-field behaviour ignores the field, and the
+encode still uses 64k).
 
 Responses:
 
@@ -299,7 +303,7 @@ Responses:
 | -----: | ------------------------------------------------------------------------------------ |
 |    200 | OK. Body is the MP3 file (`Content-Type: audio/mpeg`).                              |
 |    400 | Empty / whitespace-only `text`, or `text` longer than 2000 chars (defence-in-depth). |
-|    422 | Pydantic validation: missing `text`, `speed` outside `[0.7, 1.5]`, `text > 2000`.    |
+|    422 | Pydantic validation: missing `text`, `speed` outside `[0.7, 1.5]`, `text > 2000`, `sid` outside `[0, 102]`. |
 |    429 | Queue full: `active + waiting >= max_inflight`. Returned IMMEDIATELY (no waiting).   |
 |    500 | ffmpeg / engine failure. The body is sanitized: no internal exception text.         |
 |    503 | Engine did not load, or warmup failed. The body is sanitized: no model path.         |
@@ -326,7 +330,7 @@ Request body (only `input` is required; `speed` default is 1.0):
 | ---------------- | ------ | --------- | --------------------------------------------------- |
 | `model`          | string | `tts-1`   | Accepted, ignored (single Kokoro model).             |
 | `input`          | string | required  | ≤ 2000 UTF-8 chars.                                 |
-| `voice`          | string | `alloy`   | Accepted, ignored (Kokoro v1.1 has 103 voices, sid 0..102). |
+| `voice`          | string | `af_heart`| Kokoro voice name (e.g. `af_heart`, `zf_xiaoxiao`) or integer `sid` (0..102); mapped to a speaker slot via `app.voices.resolve_voice_sid`. Unknown names fall back to `TTS_SID`. |
 | `response_format`| string | `mp3`     | Accepted; output is always `audio/mpeg` MP3.        |
 | `speed`          | number | `1.0`     | Range `[0.25, 4.0]`; clamped to `[0.7, 1.5]` silently. |
 
@@ -337,9 +341,22 @@ endpoint.
 Example:
 
 ```bash
+# Named voice (resolves to a sid via app.voices)
 curl -X POST http://localhost:8000/v1/audio/speech \
   -H "Content-Type: application/json" \
-  -d '{"model":"tts-1","input":"你好世界","voice":"alloy","response_format":"mp3","speed":1.0}' \
+  -d '{"model":"tts-1","input":"你好世界","voice":"af_heart","response_format":"mp3","speed":1.0}' \
+  --output out.mp3
+
+# Chinese female voice by name
+curl -X POST http://localhost:8000/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{"model":"tts-1","input":"你好世界","voice":"zf_xiaoxiao","speed":1.0}' \
+  --output out.mp3
+
+# Or pick a speaker slot directly on /v1/tts (0..102)
+curl -X POST http://localhost:8000/v1/tts \
+  -H "Content-Type: application/json" \
+  -d '{"text":"你好世界","speed":1.0,"sid":48}' \
   --output out.mp3
 ```
 

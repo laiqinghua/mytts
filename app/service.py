@@ -279,6 +279,7 @@ class TtsService:
         silence_ms: int,
         ffmpeg_timeout_s: float,
         request_id: str,
+        sid: Optional[int] = None,
     ) -> Path:
         """Blocking worker: run inference + ffmpeg, return final MP3 path.
 
@@ -316,7 +317,7 @@ class TtsService:
             try:
                 assert proc.stdin is not None
                 for seg in segments:
-                    audio = self._engine.generate(seg, speed=speed)
+                    audio = self._engine.generate(seg, speed=speed, sid=sid)
                     if audio.size > 0:
                         chunk = _pcm_bytes(audio)
                         try:
@@ -420,6 +421,7 @@ class TtsService:
         segments: List[str],
         *,
         speed: float,
+        sid: Optional[int] = None,
     ) -> tuple[Path, str]:
         """Synthesise ``segments`` and return (final MP3 path, request id).
 
@@ -448,7 +450,7 @@ class TtsService:
         #    The lane cannot leak.
         try:
             worker_task: asyncio.Task[Path] = asyncio.create_task(
-                self._lane_worker(segments, speed, request_id),
+                self._lane_worker(segments, speed, request_id, sid=sid),
                 name=f"tts-lane-{request_id[:8]}",
             )
         except BaseException:
@@ -477,6 +479,7 @@ class TtsService:
         segments: List[str],
         speed: float,
         request_id: str,
+        sid: Optional[int] = None,
     ) -> Path:
         """Owns the single inference lane for one request.
 
@@ -517,6 +520,7 @@ class TtsService:
                 int(self._config.inter_segment_silence_ms),
                 float(self._config.ffmpeg_timeout_s),
                 str(request_id),
+                sid,
             )
             return final_path
         finally:

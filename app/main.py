@@ -71,6 +71,7 @@ from app.config import (
 from app.engine import SherpaOnnxTtsEngine, TtsEngine
 from app.service import InferenceError, QueueFullError, TtsService
 from app.text import segment_text
+from app.voices import KOKORO_SID_MAX, resolve_voice_sid
 
 
 # ---------------------------------------------------------------------------
@@ -101,6 +102,16 @@ class TtsRequest(BaseModel):
         le=MAX_SPEED,
         description="Speech rate multiplier; clamped to [0.7, 1.5].",
     )
+    sid: Optional[int] = Field(
+        default=None,
+        ge=0,
+        le=KOKORO_SID_MAX,
+        description=(
+            "Speaker slot for the Kokoro model (0..102; 103 speakers). "
+            "Omit to use the deployment default (TTS_SID). For the legacy "
+            "VITS backend only sid=0 is valid. Ignored if out of range."
+        ),
+    )
 
 
 class OpenaiTtsRequest(BaseModel):
@@ -113,8 +124,13 @@ class OpenaiTtsRequest(BaseModel):
     * ``input``           -- maps to ``text``; capped at ``MAX_TEXT_CHARS``
                              via Pydantic ``max_length`` (returns 422 on
                              over-limit, mirroring ``TtsRequest``).
-    * ``voice``           -- accepted, ignored (Kokoro v1.1 has 103 voices
-                             addressed by ``sid``/TTS_SID, not by name).
+    * ``voice``           -- a Kokoro voice name (e.g. ``af_heart``,
+                             ``zf_xiaoxiao``) or a bare integer ``sid``
+                             (0..102). Mapped to a speaker slot via
+                             :func:`app.voices.resolve_voice_sid`. Unknown
+                             names fall back to the deployment default
+                             (TTS_SID). For the legacy VITS backend only
+                             sid=0 is valid.
     * ``response_format`` -- accepted as a free-form string; mytts always
                              returns ``audio/mpeg`` regardless of what the
                              client asked for. This silent downcast is
@@ -130,8 +146,12 @@ class OpenaiTtsRequest(BaseModel):
         description=f"UTF-8 text; 1..{MAX_TEXT_CHARS} chars after strip.",
     )
     voice: str = Field(
-        default="alloy",
-        description="Ignored; Kokoro v1.1 exposes 103 voices via sid, not name.",
+        default="af_heart",
+        description=(
+            "Kokoro voice name (e.g. af_heart, zf_xiaoxiao) or integer sid "
+            "(0..102); mapped to a speaker slot. Unknown values fall back to "
+            "the deployment default (TTS_SID)."
+        ),
     )
     response_format: str = Field(
         default="mp3",
@@ -558,7 +578,7 @@ def create_app(
             t0 = time.perf_counter()
             try:
                 final_path, request_id = await service.generate_mp3(
-                    segments, speed=speed,
+                    segments, speed=speed, sid=body.sid,
                 )
             except QueueFullError:
                 m.requests_429_total += 1
@@ -657,11 +677,24 @@ def create_app(
             # ---- Map speed: OpenAI range [0.25, 4.0] -> mytts [0.7, 1.5] -
             speed = max(MIN_SPEED, min(MAX_SPEED, float(body.speed)))
 
+            # ---- Map voice name -> sid (Kokoro speaker slot) ------------
+            # ``resolve_voice_sid`` returns the canonical sid for a known
+            # voice name, a direct sid for a bare integer string, or the
+            # deployment default for anything unrecognised. Clamp to the
+            # valid Kokoro range so an out-of-range value (or a non-zero
+            # sid on the VITS backend) cannot reach the engine as a bad
+            # index.
+            requested_sid = resolve_voice_sid(
+                body.voice, default_sid=request.app.state.config.sid,
+            )
+            if not (0 <= requested_sid <= KOKORO_SID_MAX):
+                requested_sid = request.app.state.config.sid
+
             # ---- Inference + encode ----------------------------------------
             t0 = time.perf_counter()
             try:
                 final_path, request_id = await service.generate_mp3(
-                    segments, speed=speed,
+                    segments, speed=speed, sid=requested_sid,
                 )
             except QueueFullError:
                 m.requests_429_total += 1
